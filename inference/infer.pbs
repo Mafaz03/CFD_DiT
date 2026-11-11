@@ -1,26 +1,45 @@
 #!/bin/bash
 #PBS -N DiT_CFD_infer
 #PBS -q gpu
-#PBS -l select=1:host=node9:ncpus=10:ngpus=1
+#PBS -l select=1:host=node11:ncpus=10:ngpus=1
 #PBS -o /storage/users/mahesh/Mafaz/Projects/CFD_DiT/DiT_CFD_infer.out
 #PBS -e /storage/users/mahesh/Mafaz/Projects/CFD_DiT/DiT_CFD_infer.err
+
+set -euo pipefail
 
 cd "$PBS_O_WORKDIR"          # submit from CFD_DiT root: qsub training/infer.pbs
 
 source $USER_DIR/Mafaz/myenv/bin/activate
 
-export CUDA_VISIBLE_DEVICES="$NODE9_MIG_UUID"
+export CUDA_VISIBLE_DEVICES="$NODE11_MIG_UUID"
 export HF_HUB_OFFLINE=1
+export LD_LIBRARY_PATH=/storage/apps/gcc92/lib64:${LD_LIBRARY_PATH:-}
 
-# defaults; override with: qsub -v SOLVER=ddim,STEPS=20,RE=134 training/infer.pbs
+# defaults; override with: qsub -v DATASET=Backward_Facing_Step,SOLVER=ddim,STEPS=20,RE=134 inference/infer.pbs
 DATASET=${DATASET:-Backward_Facing_Step}
+FOUNDATION=${FOUNDATION:-0}
+LORA_ADAPTER=${LORA_ADAPTER:-0}
 SOLVER=${SOLVER:-ddim}
 STEPS=${STEPS:-20}
 RE=${RE:-134}
 SEED=${SEED:-0}
+IDX=${IDX:-10}
 
-echo "Job started on $(hostname) at $(date)"
-echo "dataset=$DATASET solver=$SOLVER steps=$STEPS re=$RE seed=$SEED"
-python3 infernce/infer.py --dataset "$DATASET" --solver "$SOLVER" \
-        --steps "$STEPS" --re "$RE" --seed "$SEED" --out results
-echo "Job finished at $(date)"
+args=(
+  --dataset "$DATASET"
+  --solver "$SOLVER"
+  --steps "$STEPS"
+  --re "$RE"
+  --seed "$SEED"
+  --out results
+  --geom_idx "$IDX"
+)
+
+if [[ "$FOUNDATION" != 0 ]]; then
+  args+=(--foundation "$FOUNDATION")
+fi
+if [[ "$LORA_ADAPTER" != 0 ]]; then
+  args+=(--lora-adapter "$LORA_ADAPTER")
+fi
+
+python3 inference/infer.py "${args[@]}"

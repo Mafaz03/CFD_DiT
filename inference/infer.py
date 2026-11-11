@@ -82,12 +82,30 @@ def main():
     ap.add_argument("--geom_idx", type=int, default=0, help="which dataset sample supplies the geometry")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="results")
+    ap.add_argument("--lora-adapter", default=None,
+                    help="optional adapter-only checkpoint produced by training.train_lora")
+    ap.add_argument("--foundation", default=None,
+                    help="base DiT checkpoint override when loading a LoRA adapter")
     a = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     names = list(config["Datasets"].keys())                        # same order as training
     ds_id = torch.tensor([names.index(a.dataset)], device=device)
     s = config["Stats"][a.dataset]
+
+    adapter = None
+    if a.lora_adapter:
+        adapter_path = Path(a.lora_adapter)
+        if not adapter_path.is_absolute():
+            adapter_path = ROOT / adapter_path
+        adapter = torch.load(adapter_path, map_location="cpu")
+        if adapter.get("format") != "cfd_dit_lora_v1":
+            raise ValueError(f"Unsupported LoRA adapter checkpoint: {adapter_path}")
+        if list(adapter.get("dataset_order", [])) != names:
+            raise ValueError(
+                "Inference config dataset order differs from the adapter checkpoint. "
+                f"Adapter={adapter.get('dataset_order')}, config={names}"
+            )
 
     scheduler = LinearNoiseScheduler(config["Scheduler"]["num_timesteps"],
                                      config["Scheduler"]["beta_start"],
@@ -102,9 +120,30 @@ def main():
     dit = DiT(d_model=d["d_model"], patch_size=d["patch_size"], grid_size=d["grid_size"],
               g_channels=d["g_channels"], timestep_emb_dim=d["timestep_emb_dim"],
               number_emb_dim=d["number_emb_dim"], num_layers=d["num_layers"],
-              num_heads=d["num_heads"], num_datasets=len(names)).to(device)
-    ckpt = torch.load(f"{ROOT}/{config['saves']['DiT_Path']}", map_location=device)
-    dit.load_state_dict(ckpt["ema"])
+              num_heads=d["num_heads"], num_datasets=len(names),
+              lora_rank=adapter["rank"] if adapter else 0,
+              lora_alpha=adapter["alpha"] if adapter else 16.0,
+              lora_dropout=adapter.get("dropout", 0.05) if adapter else 0.05).to(device)
+
+    foundation_path = a.foundation or (adapter.get("base_checkpoint") if adapter else None)
+    foundation_path = Path(foundation_path) if foundation_path else ROOT / config["saves"]["DiT_Path"]
+    if not foundation_path.is_absolute():
+        foundation_path = ROOT / foundation_path
+    ckpt = torch.load(foundation_path, map_location=device)
+    base_state = ckpt.get("ema", ckpt.get("model", ckpt))
+    if adapter:
+        missing, unexpected = dit.load_state_dict(base_state, strict=False) # _lora_ weights will be random, 
+                                                                            # filled later in `dit.load_state_dict(adapter_state, strict=False)`
+        if unexpected or any("_lora_" not in name for name in missing):
+            raise RuntimeError(f"Foundation checkpoint mismatch: missing={missing}, unexpected={unexpected}")
+        adapter_state = adapter["lora_ema"]
+        loaded = dit.load_state_dict(adapter_state, strict=False)
+        if loaded.unexpected_keys:
+            raise RuntimeError(f"Unexpected keys in LoRA adapter: {loaded.unexpected_keys}")
+        if not adapter_state:
+            raise RuntimeError("LoRA adapter checkpoint contains no adapter weights")
+    else:
+        dit.load_state_dict(base_state, strict=True)
     dit.eval()
 
     # Geometry mask and boundary classes come from a real sample; its Re is ignored.

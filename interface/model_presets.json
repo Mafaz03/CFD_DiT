@@ -1,0 +1,7 @@
+{
+  "DiT-Tiny": {"d_model": 256, "num_layers": 6, "num_heads": 4},
+  "DiT-Small": {"d_model": 512, "num_layers": 12, "num_heads": 8},
+  "DiT-Base": {"d_model": 768, "num_layers": 12, "num_heads": 12},
+  "DiT-Large": {"d_model": 1024, "num_layers": 24, "num_heads": 16},
+  "DiT-ExtraLarge": {"d_model": 1152, "num_layers": 28, "num_heads": 16}
+}

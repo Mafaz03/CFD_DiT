@@ -41,6 +41,14 @@
     "corr_lambda": 0.1,
     "out_lambda": 10.0
   },
+  "LoRA": {
+    "rank": 8,
+    "alpha": 16.0,
+    "dropout": 0.05,
+    "learning_rate": 0.0001,
+    "epochs": 100,
+    "warmup_steps": 200
+  },
   "saves": {
     "DiT_Path": "models/DiT_multi.pth",
     "DiT_Save_every": 10,

@@ -11,9 +11,13 @@ with open(f"{ROOT}/config/config.json", "r") as file:
     config = json.load(file)
 
 class TransformerLayer(torch.nn.Module):
-    def __init__(self, d_model: int, num_heads: int):
+    def __init__(self, d_model: int, num_heads: int, lora_rank: int = 0,
+                 lora_alpha: float = 16.0, lora_dropout: float = 0.05):
         super().__init__()
         self.d_model = d_model
+        self.lora_rank = int(lora_rank)
+        self.lora_scale = float(lora_alpha) / max(self.lora_rank, 1)
+        self.lora_dropout = torch.nn.Dropout(float(lora_dropout))
 
         ff_hidden_dim = 4 * self.d_model
 
@@ -24,6 +28,15 @@ class TransformerLayer(torch.nn.Module):
         self.h = num_heads
         self.qkv  = torch.nn.Linear(d_model, 3 * d_model)
         self.proj = torch.nn.Linear(d_model, d_model)
+        # Keep qkv/proj base parameter names unchanged so foundation state dicts
+        # load directly. Only these low-rank factors are trained during LoRA.
+        if self.lora_rank > 0:
+            self.qkv_lora_A = torch.nn.Parameter(torch.empty(self.lora_rank, d_model))
+            self.qkv_lora_B = torch.nn.Parameter(torch.zeros(3 * d_model, self.lora_rank))
+            self.proj_lora_A = torch.nn.Parameter(torch.empty(self.lora_rank, d_model))
+            self.proj_lora_B = torch.nn.Parameter(torch.zeros(d_model, self.lora_rank))
+            torch.nn.init.kaiming_uniform_(self.qkv_lora_A, a=5 ** 0.5)
+            torch.nn.init.kaiming_uniform_(self.proj_lora_A, a=5 ** 0.5)
         
         # Layer norm for mlp block
         self.ff_norm = torch.nn.LayerNorm(self.d_model, elementwise_affine=False, eps=1E-6)
@@ -58,10 +71,24 @@ class TransformerLayer(torch.nn.Module):
         torch.nn.init.constant_(self.adaptive_norm_layer[-1].bias, 0)
     
     def attn(self, x):
-                B, N, D = x.shape
-                q, k, v = self.qkv(x).view(B, N, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
-                o = F.scaled_dot_product_attention(q, k, v)
-                return self.proj(o.transpose(1, 2).reshape(B, N, D))
+        B, N, D = x.shape
+        qkv = self.qkv(x)
+        if self.lora_rank > 0:
+            z = self.lora_dropout(x)
+            qkv = qkv + self.lora_scale * F.linear(
+                F.linear(z, self.qkv_lora_A), self.qkv_lora_B
+            )
+
+        q, k, v = qkv.view(B, N, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
+        o = F.scaled_dot_product_attention(q, k, v)
+        o = o.transpose(1, 2).reshape(B, N, D)
+        out = self.proj(o)
+        if self.lora_rank > 0:
+            z = self.lora_dropout(o)
+            out = out + self.lora_scale * F.linear(
+                F.linear(z, self.proj_lora_A), self.proj_lora_B
+            )
+        return out
 
     def forward(self, x, condition):
         scale_shift_params = self.adaptive_norm_layer(condition).chunk(6, dim=1)
@@ -232,7 +259,8 @@ class BoundaryEncoder(torch.nn.Module):
  
 class DiT(torch.nn.Module):
     def __init__(self, d_model, patch_size, grid_size, g_channels, timestep_emb_dim, number_emb_dim, num_layers, num_heads, 
-                 cond_channels = 4, cond_size = 256, use_ckpt = False, num_datasets = 2):
+                 cond_channels = 4, cond_size = 256, use_ckpt = False, num_datasets = 2,
+                 lora_rank = 0, lora_alpha = 16.0, lora_dropout = 0.05):
         super().__init__()
 
         num_layers       = num_layers
@@ -281,7 +309,12 @@ class DiT(torch.nn.Module):
         
 
         # All Transformer Layers
-        self.layers = torch.nn.ModuleList([TransformerLayer(d_model = d_model, num_heads = num_heads) for _ in range(num_layers)])
+        self.layers = torch.nn.ModuleList([
+            TransformerLayer(d_model=d_model, num_heads=num_heads,
+                            lora_rank=lora_rank, lora_alpha=lora_alpha,
+                            lora_dropout=lora_dropout)
+            for _ in range(num_layers)
+        ])
 
         # Final normalization for unpatchify block
         self.norm = torch.nn.LayerNorm(self.d_model, elementwise_affine=False, eps=1E-6)

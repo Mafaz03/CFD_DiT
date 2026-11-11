@@ -57,8 +57,9 @@ def make_stats_tensor(names, device):
     return torch.tensor(rows, dtype=torch.float32, device=device)
 
 
-def build_split(names, train_frac=0.7, seed=0, alpha=0.5):
-    parts = [OneCFD(n, k) for k, n in enumerate(names)]
+def build_split(names, train_frac=0.7, seed=0, alpha=0.5, dataset_id_map=None):
+    dataset_id_map = dataset_id_map or {name: i for i, name in enumerate(names)}
+    parts = [OneCFD(n, dataset_id_map[n]) for n in names]
     g = torch.Generator().manual_seed(seed)
     tr, te, w = [], [], []
     for p in parts:

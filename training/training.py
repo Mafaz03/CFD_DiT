@@ -189,7 +189,9 @@ def check_empty_latent(vae, z_channels, latent_hw, device):
 # ---------------------------------------------------------------------------
 # Training
 # ---------------------------------------------------------------------------
-def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, stats, start_epoch=0):
+def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, stats,
+              start_epoch=0, learning_rate=None, warmup_steps=None,
+              save_path=None, adapter_metadata=None):
     
 
     T = config["Training"]
@@ -202,9 +204,15 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
     vae.eval().requires_grad_(False)
     ema = deepcopy(dit).eval().requires_grad_(False)
 
-    opt = AdamW(dit.parameters(), lr=T["learning_rate"], weight_decay=0)
-    total_steps = epochs * math.ceil(len(train_loader) / acc)
-    warm = T["warmup_steps"]
+    trainable_params = [p for p in dit.parameters() if p.requires_grad]
+    if not trainable_params:
+        raise ValueError("No trainable DiT parameters were found")
+    lr = T["learning_rate"] if learning_rate is None else learning_rate
+    opt = AdamW(trainable_params, lr=lr, weight_decay=0)
+    steps_per_epoch = math.ceil(len(train_loader) / acc)
+    total_steps = max(1, epochs * steps_per_epoch)
+    warm = T["warmup_steps"] if warmup_steps is None else warmup_steps
+    warm = max(1, int(warm))
     lr_fn = lambda s: min(1.0, (s + 1) / warm) * (0.5 * (1 + math.cos(math.pi * min(s, total_steps) / total_steps)))
     sched = LambdaLR(opt, lr_fn)
 
@@ -213,7 +221,7 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
     step_count = 0
     @torch.no_grad()
     def ema_update():
-        global step_count   # or use nonlocal inside train_dit
+        nonlocal step_count
         step_count += 1
         d = min(T["ema_decay"], (1 + step_count) / (10 + step_count))
         for pe, p in zip(ema.parameters(), dit.parameters()):
@@ -255,8 +263,16 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
             total = eps_loss + bc + out + gr + cr
             (total / acc).backward()
 
-            if step % acc == 0:
-                torch.nn.utils.clip_grad_norm_(dit.parameters(), T["grad_clip"])
+            # Flush a short final accumulation window so every batch contributes.
+            window_size = min(acc, len(train_loader) - ((step - 1) // acc) * acc)
+            if step % acc == 0 or step == len(train_loader):
+                if window_size < acc:
+                    # Losses were divided by `acc`; rescale the partial window
+                    # to the same average gradient as a full accumulation step.
+                    for parameter in trainable_params:
+                        if parameter.grad is not None:
+                            parameter.grad.mul_(acc / window_size)
+                torch.nn.utils.clip_grad_norm_(trainable_params, T["grad_clip"])
                 opt.step(); sched.step(); opt.zero_grad(); ema_update()
 
             for k, v in zip(sums, (eps_loss, bc, out, gr, cr, total)):
@@ -273,9 +289,25 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
               f"lr={sched.get_last_lr()[0]:.2e}", flush=True)
 
         if (epoch + 1) % config["saves"]["DiT_Save_every"] == 0 or epoch + 1 == epochs:
-            torch.save({"model": dit.state_dict(), 
-                        "ema": ema.state_dict(),
-                        "opt": opt.state_dict(), 
-                        "epoch": epoch + 1},
-                       config["saves"]["DiT_Path"])
+            destination = save_path or config["saves"]["DiT_Path"]
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            if adapter_metadata is not None:
+                ema_state = ema.state_dict()
+                adapter_state = {
+                    key: value.detach().cpu()
+                    for key, value in ema_state.items()
+                    if "_lora_" in key
+                }
+                if not adapter_state:
+                    raise RuntimeError("LoRA checkpoint requested, but no LoRA parameters were found")
+                payload = {
+                    **adapter_metadata,
+                    "format": "cfd_dit_lora_v1",
+                    "lora_ema": adapter_state,
+                    "epoch": epoch + 1,
+                }
+            else:
+                payload = {"model": dit.state_dict(), "ema": ema.state_dict(),
+                           "opt": opt.state_dict(), "epoch": epoch + 1}
+            torch.save(payload, destination)
     return losses, test_losses
