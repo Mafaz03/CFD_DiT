@@ -9,6 +9,7 @@ cd "$PBS_O_WORKDIR"
 
 source $USER_DIR/Mafaz/myenv/bin/activate
 
+export LD_LIBRARY_PATH=/storage/apps/gcc92/lib64:${LD_LIBRARY_PATH:-}
 export CUDA_VISIBLE_DEVICES="$NODE9_MIG_UUID"
 
 echo "Job started on $(hostname) at $(date)"
