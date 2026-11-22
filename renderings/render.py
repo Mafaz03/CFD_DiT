@@ -68,6 +68,8 @@ V_CLIP_MAX = config["Stats"][args.meta]["V_CLIP_MAX"]
 
 P_CLIP_MIN = config["Stats"][args.meta]["P_CLIP_MIN"]
 P_CLIP_MAX = config["Stats"][args.meta]["P_CLIP_MAX"]
+P_TARGET_COL = "p (Pa)"
+P_TARGET_LABEL = "P (Pa)"
 
 
 vae = VAE(device = device, freeze = True, scaling_factor = config["VAE"]["scaling_factor"], path = f"{ROOT}/pretrained/sd-vae-ft-mse").to(device)
@@ -172,13 +174,13 @@ def ground_truth(re: float, plot: bool):
 
     lin = np.linspace(0, 1, 256)
 
-    df = df.dropna(subset=["x", "y", "u (m/s)", "v (m/s)", "p (Pa)"])
+    df = df.dropna(subset=["x", "y", "u (m/s)", "v (m/s)", P_TARGET_COL])
 
     x = df['x']
     y = df['y']
     u = df["u (m/s)"].values.astype(np.float32)
     v = df["v (m/s)"].values.astype(np.float32)
-    P = df["p (Pa)"].values.astype(np.float32)
+    P = df[P_TARGET_COL].values.astype(np.float32)
 
     points = np.stack([x, y], axis=1)
 
@@ -228,7 +230,7 @@ def ground_truth(re: float, plot: bool):
 
         p_c = axes[2].contourf(P_grid, levels=300, cmap="jet")
         plt.colorbar(p_c, ax=axes[2])
-        axes[2].set_title("P")
+        axes[2].set_title(P_TARGET_LABEL)
         axes[2].set_xlabel("x")
         axes[2].set_ylabel("y")
 
@@ -323,7 +325,7 @@ def predict(re_value, sample_fn,
 
         c2 = axes[2].contourf(x_grid, y_grid, p, levels=200, cmap="jet")
         fig.colorbar(c2, ax=axes[2])
-        axes[2].set_title("P (Pa)")
+        axes[2].set_title(P_TARGET_LABEL)
 
         c3 = axes[3].contourf(x_grid, y_grid, mag, levels=200, cmap="jet")
         fig.colorbar(c3, ax=axes[3])
@@ -455,11 +457,11 @@ with imageio.get_writer(f"{ROOT}/renderings/renders/{args.save_file}.mp4", fps=1
         ####################################################################
         c = axes[2, 0].contourf(lin, lin, np.where(bool_mask, p_grid_actual, np.nan), levels=100, cmap="jet")
         plt.colorbar(c, ax=axes[2, 0], format=tkr.FormatStrFormatter('%.2f'))
-        axes[2, 0].set_title("Pressure Actual")
+        axes[2, 0].set_title(f"Pressure Actual: {P_TARGET_LABEL}")
 
         c = axes[2, 1].contourf(lin, lin, np.where(bool_mask, p_grid_pred, np.nan), levels=100, cmap="jet")
         plt.colorbar(c, ax=axes[2, 1], format=tkr.FormatStrFormatter('%.2f'))
-        axes[2, 1].set_title("Pressure Prediction")
+        axes[2, 1].set_title(f"Pressure Prediction: {P_TARGET_LABEL}")
 
         c = axes[2, 2].contourf(lin, lin, np.where(bool_mask, p_difference, np.nan), levels=100, cmap="hot")
         plt.colorbar(c, ax=axes[2, 2], format=tkr.FormatStrFormatter('%.2f'))

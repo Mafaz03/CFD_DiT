@@ -10,13 +10,14 @@ class OneCFD(Dataset):
 
     def __init__(self, name, ds_id):
         self.ds_id = ds_id
-        self.stats = config["Stats"][name]
+        self.meta = config["Datasets"][name].get("meta", name)
+        self.stats = config["Stats"][self.meta]
         self.weight = config["Datasets"][name].get("weight", 1.0)
 
         folder = config["Datasets"][name]["folder"]
         self.data = dataset_csv(
             folder=f"{ROOT}/Data/Problems/{folder}",
-            meta=name,
+            meta=self.meta,
             include_boundary_type=True,
         )
 
@@ -52,7 +53,8 @@ def make_stats_tensor(names, device):
     """Shape (num_datasets, 3, 2): [dataset][u, v, p][min, max]"""
     rows = []
     for n in names:
-        s = config["Stats"][n]
+        meta = config["Datasets"][n].get("meta", n)
+        s = config["Stats"][meta]
         rows.append([[s[f"{c}_CLIP_MIN"], s[f"{c}_CLIP_MAX"]] for c in "UVP"])
     return torch.tensor(rows, dtype=torch.float32, device=device)
 

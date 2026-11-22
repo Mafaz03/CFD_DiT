@@ -18,6 +18,11 @@ def compute_raw_stats(folder: str, json_file: str, meta: str, low_pct: float = 0
                        length_cap: float = None):
     folder = Path(folder)
     files = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".csv")
+    if not files:
+        raise FileNotFoundError(
+            f"No CSV files found directly in {folder}. Point --folder to the directory "
+            "that contains the CSVs (for sweep output, this is usually <topic>_laminar_sweep/raw_csv)."
+        )
 
     all_u, all_v, all_p, all_re = [], [], [], []
 
@@ -101,7 +106,8 @@ if __name__ == "__main__":
     parser.add_argument("-l_c", "--length_cap", default=None, type=float)
     args = parser.parse_args()
 
-    stats = compute_raw_stats(args.folder, args.json_file, args.meta, args.low_pct, args.high_pct, args.length_cap)
+    stats = compute_raw_stats(args.folder, args.json_file, args.meta, args.low_pct,
+                              args.high_pct, args.length_cap)
 
     # Write/merge into config.json automatically under Stats[meta]
     config_path = f"{ROOT}/config/config.json"

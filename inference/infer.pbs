@@ -15,7 +15,7 @@ export CUDA_VISIBLE_DEVICES="$NODE11_MIG_UUID"
 export HF_HUB_OFFLINE=1
 export LD_LIBRARY_PATH=/storage/apps/gcc92/lib64:${LD_LIBRARY_PATH:-}
 
-# defaults; override with: qsub -v DATASET=Backward_Facing_Step,SOLVER=ddim,STEPS=20,RE=134 inference/infer.pbs
+# defaults; override with: qsub -v FOUNDATION=models/DiT_Base,DATASET=Backward_Facing_Step,SOLVER=ddim,STEPS=20,RE=134 inference/infer.pbs
 DATASET=${DATASET:-Backward_Facing_Step}
 FOUNDATION=${FOUNDATION:-0}
 LORA_ADAPTER=${LORA_ADAPTER:-0}

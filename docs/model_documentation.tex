@@ -1,0 +1,118 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.45in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype}
+\usepackage{amsmath,amssymb,booktabs,tabularx,array}
+\usepackage{xcolor,graphicx,enumitem,hyperref}
+\graphicspath{{images/}{../images/}}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\setlength{\parindent}{0pt}\setlength{\parskip}{2.5pt}
+\setlength{\topsep}{2pt}\setlength{\partopsep}{0pt}
+\setlist{nosep,leftmargin=1.15em}
+\pagestyle{plain}
+\title{\vspace{-1.7em}Boundary-Conditioned Latent Diffusion for CFD Fields}
+\author{Model architecture, Heun sampling, and DDIM evaluation}
+\date{20 November 2026}
+\begin{document}\small\maketitle\vspace{-2.4em}
+
+\begin{abstract}
+We document a conditional latent diffusion model for two-dimensional computational fluid dynamics (CFD) fields. A frozen variational autoencoder (VAE) maps velocity and pressure fields to a compact latent grid, and a boundary-conditioned Diffusion Transformer (DiT) predicts the added noise. We describe the adaLN-Zero transformer block and the implemented Heun predictor--corrector sampler for the DDIM probability-flow ODE. The supplied performance logs and field visualizations are from the separate DDIM sampler. They show the accuracy, residual, and runtime behavior of 5--20 DiT-call sweeps for sudden contraction, wall bump, and flow past a cylinder; one wall-bump sweep point uses a mismatched Reynolds-number reference and is identified as such.
+\end{abstract}
+
+\section{Introduction}
+Learning CFD fields across geometries requires conditioning on both flow parameters and boundary information. The model described here predicts normalized $(u,v,p)$ fields on a $256\times256$ grid. It uses latent diffusion to reduce the spatial cost of denoising and incorporates geometry-specific boundary maps into the transformer. The implementation also provides DDPM, DDIM, and Heun-based inference paths; measured results presented here are limited to DDIM runs.
+
+\section{Methods}
+\subsection{Latent DiT architecture}
+A pretrained frozen VAE encodes the three-channel field into a four-channel $32\times32$ latent. The configured denoiser has hidden width $d=768$, 12 transformer blocks, 8 attention heads, and $2\times2$ patch size (256 tokens). Fixed two-dimensional sinusoidal positions are added to patch embeddings. The linear DDPM schedule uses 1,000 timesteps and $\beta\in[10^{-4},0.02]$; the VAE latent scaling factor is 0.1674096.
+
+Four boundary maps (no-slip, inlet, outlet, moving wall) pass through a strided-convolution encoder to produce a $16\times16$ boundary-token grid and a pooled global vector. Boundary tokens are added to the latent sequence and reinjected before each transformer block. The conditioning vector sums the timestep embedding, Reynolds-number embedding, boundary global vector, and learned dataset-ID embedding. The configured data groups include sudden contraction, wall bump, lid-driven flow, cylinder flow, and backward-facing step.
+
+\begin{figure}[ht]
+\centering
+\begin{minipage}[t]{0.48\linewidth}\centering
+\includegraphics[width=0.98\linewidth,height=2.65in,keepaspectratio]{dit_boundary_conditioned_architecture.png}\\[-2pt]
+{\footnotesize (a) Boundary-conditioned DiT data and conditioning paths.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}\centering
+\includegraphics[width=0.98\linewidth,height=2.65in,keepaspectratio]{dit_block_adaln_zero_detail.png}\\[-2pt]
+{\footnotesize (b) adaLN-Zero transformer block.}
+\end{minipage}
+\caption{Combined architecture: spatial tokens, boundary conditioning, adaptive transformer block, and residual gates. The block sketch labels $d=512$ illustratively; the configured DiT uses $d=768$.}
+\label{fig:architecture}
+\end{figure}
+
+\newpage
+\subsection{Training objective and transformer block}
+For encoded clean latent $z_0$, training samples noise $\epsilon$ and timestep $t$, then constructs
+\[
+z_t=\sqrt{\bar\alpha_t}z_0+\sqrt{1-\bar\alpha_t}\,\epsilon.
+\]
+The main loss is per-sample masked MSE between predicted and target noise. The training loop also computes decoded wall, outside-domain, gradient, and correlation losses on selected low-noise samples. It supports EMA, gradient clipping, bfloat16, and gradient checkpointing.
+
+Each transformer block uses adaptive LayerNorm, multi-head self-attention, a learned gate, and a residual connection, followed by a second adaptive LayerNorm and a $768\to3072\to768$ GELU MLP with its own gate and skip connection. A SiLU--linear condition projection produces six modulation vectors (shift, scale, gate for each sublayer). This projection is zero-initialized, so both residual branches start gated off. Attention uses scaled dot-product attention.
+
+\textbf{LoRA adaptation.} The dataset-specific adapter path loads a foundation DiT checkpoint, adds low-rank updates to each block's QKV and attention output-projection matrices, and freezes the base weights. With rank $r=8$, scale $\alpha=16$, and dropout 0.05, only the LoRA A/B factors are trained; the VAE, boundary encoder, dataset embedding, attention base weights, and MLP remain fixed. At $d=768$ across 12 blocks, this is $6dr$ parameters per block, or 442,368 trainable adapter parameters in total. This focuses adaptation on attention while retaining the shared foundation representation; no separate quality gain is assumed without a matched evaluation.
+
+\textbf{Compute-aware fit.} The VAE reduces each $256\times256$ field to a $32\times32$ latent (64 times fewer spatial positions), and $2\times2$ latent patching gives 256 global-attention tokens. At 8 heads, a dense attention matrix contains $8\times256^2=524{,}288$ query--key positions per sample per block. This is 16 times fewer pair positions than attention over all 1,024 latent cells, before kernel and memory optimizations. This is a shape-based comparison, not a measured FLOP count.
+
+\textbf{Field normalization.} Pressure uses the legacy $p\,(\mathrm{Pa})$ field. Velocity and pressure targets are clipped to dataset-specific ranges and linearly mapped to $[-1,1]$ for training; inference reverses this range map.
+
+\subsection{Heun predictor--corrector sampler}
+The implemented \texttt{sample\_heun} method integrates the DDIM probability-flow ODE. For the current latent $z_t$, predicted noise $\hat\epsilon_t$, and descending interval $\Delta t<0$, it evaluates the first slope, predicts the next latent, evaluates a second slope there, and corrects using their average:
+\[
+k_1=f(z_t,\hat\epsilon_t,t),\quad z_{\rm pred}=M(z_t+\Delta t k_1),\quad
+k_2=f(z_{\rm pred},\hat\epsilon_{t+\Delta t},t+\Delta t),
+\]
+\[
+z_{t+\Delta t}=M\left[z_t+\frac{\Delta t}{2}(k_1+k_2)\right],\qquad
+f(z,\hat\epsilon,t)=\frac{\partial_t\bar\alpha_t}{2\bar\alpha_t}
+\left(z-\frac{\hat\epsilon}{\sqrt{1-\bar\alpha_t}}\right).
+\]
+Here $M$ is the latent fluid mask; the scheduler estimates $\partial_t\bar\alpha_t$ by finite differences. With 20 selected time points there are 19 intervals, two DiT evaluations per interval, and one final evaluation to estimate $z_0$: 39 calls total. The initial latent is random, but no additional random noise is injected during Heun correction. The results in the next section are DDIM runs, not Heun measurements; no Heun benchmark values were supplied.
+
+\newpage
+\section{Results and discussion: DDIM sampling}
+The reported RMSE values compare generated fields with the selected dataset sample, over fluid cells. Residuals are medians over the interior. Table~\ref{tab:ddim} reports the 20-call logs; the call-count sweep is shown in Figure~\ref{fig:sweep}.
+
+\begin{table}[h]
+\centering\scriptsize
+\caption{20-call DDIM results from the supplied logs.}
+\label{tab:ddim}
+\resizebox{0.98\linewidth}{!}{\begin{tabular}{lrrrrrr}
+\toprule
+Case (requested/reference Re) & Time (s) & RMSE $|V|$ (m/s) & RMSE $p$ (Pa) & Median $|\nabla\cdot u|$ (s$^{-1}$) & Median momentum (m/s$^2$) \\
+\midrule
+Sudden contraction (1.18156 / 1.18156) & 1.749 & 0.0849079 & 0.0097989 & 0.292485 & 349.392 \\
+Wall bump (1.18156 / 1.39608)$^*$ & 2.169 & 0.0270148 & 0.0063215 & 0.118629 & 247.736 \\
+Flow past cylinder (15.5 / 15.5) & 1.724 & 0.0099114 & 0.0024354 & 0.049195 & 3.997 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\vspace{-5pt}{\scriptsize $^*$This is the recorded wall-bump run: requested Re=1.18156, selected reference Re=1.39608. It is retained as observed data; the Reynolds-number mismatch limits direct comparison with matched-Re runs.}
+
+Figure~\ref{fig:fields} shows the supplied 20-step field visualizations (seed 0). The wall-bump visualization is a separate matched-Re run at Re=1.39608 and should not be conflated with the mismatched sweep row in Table~\ref{tab:ddim}.
+
+\begin{figure}[h]
+\centering
+\scriptsize
+\textbf{(a) Flow past cylinder, Re=15.5}\par\vspace{1pt}
+\includegraphics[width=0.65\linewidth]{flow_past_cylinder_ddim_20_Re15.5.png}\par\vspace{2pt}
+\textbf{(b) Wall bump, Re=1.39608}\par\vspace{1pt}
+\includegraphics[width=0.65\linewidth]{wall_bump_ddim_20_Re1.39608.png}\par\vspace{2pt}
+\textbf{(c) Sudden contraction, Re=1.18156}\par\vspace{1pt}
+\includegraphics[width=0.65\linewidth]{sudden_contraction_ddim_20_Re1.18156.png}
+\caption{Generated fields and interior residual maps from 20-step DDIM runs.}
+\label{fig:fields}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.70\linewidth]{images.png}
+\caption{DDIM sweep: error, residual, and sampling-plus-decode time versus DiT calls. All logged measurements are plotted, including the wall-bump 20-call run with requested Re=1.18156 and selected reference Re=1.39608. The 10-call sudden-contraction timing was not reported.}
+\label{fig:sweep}
+\end{figure}
+
+\textbf{Low-step behavior.} For flow past a cylinder, the 5-call result has speed RMSE 0.00902 versus 0.00991 at 20 calls and pressure RMSE 0.00226 versus 0.00244. For wall bump at matched Re, 5 calls gives speed RMSE 0.02433 versus 0.02629 at 15 calls and pressure RMSE 0.00560 versus 0.00605. Sudden contraction is less forgiving: speed RMSE rises from 0.08491 at 20 calls to 0.09809 at 5 calls, although pressure RMSE stays comparable (0.00980 versus 0.00920). The observed 5-call times are lower, but savings vary by case and include fixed VAE decode/runtime overhead. These single-seed comparisons against selected samples suggest that low-step DDIM can retain useful field accuracy on these cases, while the trade-off depends on geometry and metric; they do not establish generalization.
+
+\end{document}

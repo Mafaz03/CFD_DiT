@@ -18,12 +18,59 @@ def _average_duplicate_values(inverse, values, n_unique):
     return np.divide(sums, counts, out=np.full(n_unique, np.nan), where=counts > 0)
 
 
+def _comsol_fields_by_re(columns):
+    """Map each COMSOL Re tag to its x/y/u/v/p column positions.
+
+    COMSOL repeats x and y for every parameter value, so columns cannot be
+    consumed as fixed u/v/p triplets after the first coordinate pair.
+    """
+    fields_by_re = {}
+    for column_index, column in enumerate(columns):
+        name = str(column).strip()
+        match = re.search(r"\s*@\s*Re\s*=\s*([0-9.eE+-]+)\s*$", name, re.IGNORECASE)
+        if match is None:
+            continue
+
+        expression = name[:match.start()].strip()
+        re_value = match.group(1)
+        if expression in {"x", "y"}:
+            field = expression
+        elif re.search(r"\bu\b", expression):
+            field = "u"
+        elif re.search(r"\bv\b", expression):
+            field = "v"
+        elif re.search(r"\bp\b", expression):
+            field = "p"
+        else:
+            continue
+
+        re_fields = fields_by_re.setdefault(re_value, {})
+        if field in re_fields:
+            raise ValueError(
+                f"Multiple {field} columns found for Re={re_value}: "
+                f"{columns[re_fields[field]]!r} and {column!r}"
+            )
+        re_fields[field] = column_index
+
+    required_fields = {"u", "v", "p"}
+    for re_value, field_indices in fields_by_re.items():
+        missing = required_fields - field_indices.keys()
+        if missing:
+            raise ValueError(
+                f"Missing {', '.join(sorted(missing))} column(s) for Re={re_value}; "
+                f"recognized fields: {sorted(field_indices)}"
+            )
+    if not fields_by_re:
+        raise ValueError("No COMSOL columns tagged with '@ Re=...' were recognized")
+    return fields_by_re
+
+
 # ============================================================
 # COMSOL DAT FILES -> CSV CONVERSION
 # ============================================================
 
-file_paths = ["Data/re_full.dat", "Data/re_06_hori.dat", "Data/re_06_verti.dat", "Data/re_rand.dat"]
-output_dirs = [Path("Data/Problems/re_full"), Path("Data/Problems/re_06_hori"), Path("Data/Problems/re_06_verti"), Path("Data/Problems/re_rand")]
+file_paths = ["Data/inlet_outlet_1_1.dat", "Data/inlet_outlet_1_2.dat", "Data/inlet_outlet_2_1.dat", "Data/inlet_outlet_2_2.dat"]
+output_dirs = [Path("Data/Problems/inlet_outlet_1_1"), Path("Data/Problems/inlet_outlet_1_2"), Path("Data/Problems/inlet_outlet_2_1"), Path("Data/Problems/inlet_outlet_2_2")]
 
 for file_path, output_dir in zip(file_paths, output_dirs):
     comment_chars = ("%", "#", "!", "/", ";", "@")
@@ -71,25 +118,17 @@ for file_path, output_dir in zip(file_paths, output_dirs):
     print("Original COMSOL data:", df.shape)
 
 
-    re_values = []
-
-    for col in df.columns:
-
-        match = re.search(r"Re=([0-9.]+)", str(col))
-
-        if match:
-
-            Re = match.group(1)
-
-            if Re not in re_values:
-                re_values.append(Re)
+    fields_by_re = _comsol_fields_by_re(df.columns)
+    re_values = list(fields_by_re)
 
     print("Number of Reynolds numbers:", len(re_values))
 
 
 
-    x = df["x"].astype(float).values
-    y = df["y"].astype(float).values
+    # The first two columns are the shared base x,y coordinates. COMSOL also
+    # exports repeated x/y columns alongside each Re's u/v/p expressions.
+    x = pd.to_numeric(df.iloc[:, 0], errors="coerce").to_numpy(dtype=float)
+    y = pd.to_numeric(df.iloc[:, 1], errors="coerce").to_numpy(dtype=float)
     coordinate_valid = np.isfinite(x) & np.isfinite(y)
     df = df.loc[coordinate_valid].reset_index(drop=True)
     x, y = x[coordinate_valid], y[coordinate_valid]
@@ -123,28 +162,19 @@ for file_path, output_dir in zip(file_paths, output_dirs):
 
     re_json = {}
 
-    for i in range(2, len(df.columns), 3):
-        # Prevent index out of bounds if columns don't align in exact triplets at the end
-        if i + 2 >= len(df.columns):
-            break
-
-        u_col = df.columns[i]
-        v_col = df.columns[i + 1]
-        p_col = df.columns[i + 2]
-
-        # Extract Re from actual column name
-        match = re.search(r"Re=([0-9.]+)", str(u_col))
-
-        if match is None:
-            raise ValueError(f"Could not find Re in {u_col}")
-
-        Re = match.group(1)
+    for Re, field_indices in fields_by_re.items():
 
         print(f"Processing Re = {Re}")
 
-        u = _average_duplicate_values(inverse, df[u_col].astype(float).values, len(points))
-        v = _average_duplicate_values(inverse, df[v_col].astype(float).values, len(points))
-        p = _average_duplicate_values(inverse, df[p_col].astype(float).values, len(points))
+        u = _average_duplicate_values(
+            inverse, pd.to_numeric(df.iloc[:, field_indices["u"]], errors="coerce").to_numpy(dtype=float), len(points)
+        )
+        v = _average_duplicate_values(
+            inverse, pd.to_numeric(df.iloc[:, field_indices["v"]], errors="coerce").to_numpy(dtype=float), len(points)
+        )
+        p = _average_duplicate_values(
+            inverse, pd.to_numeric(df.iloc[:, field_indices["p"]], errors="coerce").to_numpy(dtype=float), len(points)
+        )
 
         U = np.ma.filled(mtri.LinearTriInterpolator(triangulation, u)(X, Y), np.nan)
         V = np.ma.filled(mtri.LinearTriInterpolator(triangulation, v)(X, Y), np.nan)

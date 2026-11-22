@@ -11,17 +11,18 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import numpy as np
+import pandas as pd
 import torch
 from matplotlib.path import Path as PolygonPath
 from PIL import Image, ImageDraw
-from scipy.ndimage import binary_erosion
-from scipy.spatial import cKDTree
+from scipy.ndimage import binary_erosion, distance_transform_edt
 
 ROOT = Path(__file__).resolve().parent.parent
 UI_DIR = Path(__file__).resolve().parent
@@ -30,7 +31,7 @@ RESULTS_DIR = UI_DIR / "results"
 CONFIG = json.loads((ROOT / "config" / "config.json").read_text())
 PRESETS = json.loads((UI_DIR / "model_presets.json").read_text())
 GRID = 256
-MODEL_CACHE: dict[tuple[str, str, str, str], tuple[torch.nn.Module, object, object, str]] = {}
+MODEL_CACHE: dict[tuple[str, ...], tuple[torch.nn.Module, object, object, str]] = {}
 MODEL_LOCK = threading.Lock()
 INFERENCE_LOCK = threading.Lock()
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -84,6 +85,101 @@ def _catalog() -> dict:
     }
 
 
+def _dataset_folder(dataset: str) -> Path:
+    if dataset not in CONFIG["Datasets"]:
+        raise ValueError("Select a configured physics dataset")
+    folder = (ROOT / "Data" / "Problems" / CONFIG["Datasets"][dataset]["folder"]).resolve()
+    problems = (ROOT / "Data" / "Problems").resolve()
+    if problems not in folder.parents or not folder.is_dir():
+        raise ValueError(f"Dataset folder is missing for {dataset}")
+    return folder
+
+
+def _dataset_meta(dataset: str) -> str:
+    if dataset not in CONFIG["Datasets"]:
+        raise ValueError("Select a configured physics dataset")
+    return CONFIG["Datasets"][dataset].get("meta", dataset)
+
+
+def _dataset_cases(dataset: str) -> list[dict]:
+    folder = _dataset_folder(dataset)
+    meta = _dataset_meta(dataset)
+    paths = sorted(folder.glob("*.csv"))
+    stems = {path.stem for path in paths}
+    map_paths = sorted((ROOT / "Data" / "Problems").glob("*.json"))
+    candidates = []
+    for re_path in map_paths:
+        try:
+            re_map = json.loads(re_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        overlap = len(stems.intersection(re_map))
+        if overlap:
+            preferred = re_path.stem == meta
+            candidates.append((overlap, preferred, re_map))
+    re_map = max(candidates, key=lambda item: (item[0], item[1]))[2] if candidates else {}
+    return [{"file": path.name,
+             "reynolds": float(re_map[path.stem]) if path.stem in re_map else None}
+            for path in paths]
+
+
+def _load_dataset_case(dataset: str, case_file: str, seed: int = 0) -> tuple[np.ndarray, np.ndarray, float | None]:
+    """Load a dataset mask and boundary map with infer.py's dataset preprocessing."""
+    cases = _dataset_cases(dataset)
+    case = next((item for item in cases if item["file"] == Path(case_file).name), None)
+    if case is None or case_file != Path(case_file).name:
+        raise ValueError("Choose a valid CSV case from the selected dataset")
+    folder = _dataset_folder(dataset)
+    selected_path = (folder / case["file"]).resolve()
+    df = pd.read_csv(selected_path)
+    n = GRID
+    cfg = CONFIG["Stats"][_dataset_meta(dataset)]
+    u = pd.to_numeric(df["u (m/s)"], errors="coerce").to_numpy(dtype=np.float32).reshape(n, n)
+    v = pd.to_numeric(df["v (m/s)"], errors="coerce").to_numpy(dtype=np.float32).reshape(n, n)
+    p = pd.to_numeric(df["p (Pa)"], errors="coerce").to_numpy(dtype=np.float32).reshape(n, n)
+    mask_values = pd.to_numeric(df["mask"], errors="coerce").to_numpy(dtype=np.float32)
+    mask = (np.isfinite(mask_values) & (mask_values > 0.5)).reshape(n, n)
+    mask &= ~np.isnan(u) & ~np.isnan(v) & ~np.isnan(p)
+    if "boundary_type" in df.columns:
+        labels = (pd.to_numeric(df["boundary_type"], errors="coerce").fillna(0)
+                  .to_numpy(dtype=np.uint8).reshape(n, n))
+    else:
+        from scipy.ndimage import binary_erosion as erode
+        edge = mask & ~erode(mask)
+        wall = np.isclose(u, 0.0, atol=0.1) & np.isclose(v, 0.0, atol=0.1)
+        inlet = np.isclose(u, 1.0, atol=0.1) & np.isclose(v, 0.0, atol=0.1)
+        labels = np.zeros((n, n), dtype=np.uint8)
+        labels[edge & wall] = 1
+        labels[edge & inlet] = 2
+    # Match dataset_csv's one-axis random translation, seeded by infer.py.
+    random_state = np.random.get_state()
+    try:
+        np.random.seed(int(seed))
+        ys, xs = np.where(mask)
+        if len(ys):
+            x_lo, x_hi = -xs.min(), n - 1 - xs.max()
+            y_lo, y_hi = -ys.min(), n - 1 - ys.max()
+            axes_with_room = []
+            if x_hi - x_lo > 0:
+                axes_with_room.append("x")
+            if y_hi - y_lo > 0:
+                axes_with_room.append("y")
+            dx = dy = 0
+            if axes_with_room:
+                if np.random.choice(axes_with_room) == "x":
+                    dx = np.random.randint(x_lo, x_hi + 1)
+                else:
+                    dy = np.random.randint(y_lo, y_hi + 1)
+            if dx or dy:
+                mask = np.roll(mask, shift=(dy, dx), axis=(0, 1))
+                labels = np.roll(labels, shift=(dy, dx), axis=(0, 1))
+    finally:
+        np.random.set_state(random_state)
+    if mask.shape != (GRID, GRID) or labels.shape != (GRID, GRID):
+        raise ValueError(f"Dataset case must resolve to a {GRID}×{GRID} mask and boundary map")
+    return mask, labels, case["reynolds"]
+
+
 def _model_state(checkpoint: dict) -> dict:
     state = checkpoint.get("ema", checkpoint.get("model", checkpoint))
     if not isinstance(state, dict) or "ds_embed.weight" not in state:
@@ -91,8 +187,13 @@ def _model_state(checkpoint: dict) -> dict:
     return state
 
 
-def _load_model(base_rel: str, adapter_rel: str | None, preset_name: str):
-    key = (base_rel, adapter_rel or "", preset_name, DEVICE)
+def _load_model(base_rel: str, adapter_rels: list[str], adapter_mix: float, preset_name: str):
+    adapter_rels = [item for item in adapter_rels if item]
+    if len(adapter_rels) > 2 or len(set(adapter_rels)) != len(adapter_rels):
+        raise ValueError("Choose one or two distinct LoRA adapters")
+    if not 0.0 <= adapter_mix <= 1.0 or not np.isfinite(adapter_mix):
+        raise ValueError("LoRA blend weight must be between 0 and 1")
+    key = (base_rel, "|".join(adapter_rels), f"{adapter_mix:.6f}", preset_name, DEVICE)
     with MODEL_LOCK:
         if key in MODEL_CACHE:
             return MODEL_CACHE[key]
@@ -129,11 +230,10 @@ def _load_model(base_rel: str, adapter_rel: str | None, preset_name: str):
                 "Keep dataset order and count compatible with the trained checkpoint."
             )
 
-        adapter = None
-        rank = 0
-        alpha = 16.0
-        dropout = 0.05
-        if adapter_rel:
+        adapters = []
+        adapter_weights = ([1.0] if len(adapter_rels) == 1 else
+                           [1.0 - adapter_mix, adapter_mix] if len(adapter_rels) == 2 else [])
+        for adapter_rel in adapter_rels:
             adapter_path = _safe_model_path(adapter_rel)
             adapter = torch.load(adapter_path, map_location="cpu", weights_only=False)
             if not isinstance(adapter, dict) or adapter.get("format") != "cfd_dit_lora_v1":
@@ -141,9 +241,16 @@ def _load_model(base_rel: str, adapter_rel: str | None, preset_name: str):
             adapter_order = list(adapter.get("dataset_order", []))
             if adapter_order and adapter_order != names:
                 raise ValueError(f"Adapter dataset order {adapter_order} differs from config order {names}")
-            rank = int(adapter["rank"])
-            alpha = float(adapter["alpha"])
-            dropout = float(adapter.get("dropout", 0.05))
+            trained_base = adapter.get("base_checkpoint")
+            if trained_base and Path(trained_base).name != base_path.name:
+                raise ValueError(
+                    f"Adapter {Path(adapter_rel).name} was trained from {Path(trained_base).name}, "
+                    f"but the selected foundation is {base_path.name}"
+                )
+            adapters.append(adapter)
+        rank = sum(int(adapter["rank"]) for adapter in adapters)
+        alpha = float(rank) if rank else 16.0
+        dropout = 0.0 if adapters else 0.05
 
         d = CONFIG["DiT"]
         dit = DiT(
@@ -153,18 +260,33 @@ def _load_model(base_rel: str, adapter_rel: str | None, preset_name: str):
             num_datasets=len(names), use_ckpt=False,
             lora_rank=rank, lora_alpha=alpha, lora_dropout=dropout,
         ).to(DEVICE)
-        if adapter is None:
+        if not adapters:
             dit.load_state_dict(base_state, strict=True)
         else:
             missing, unexpected = dit.load_state_dict(base_state, strict=False)
             if unexpected or any("_lora_" not in name for name in missing):
                 raise ValueError(f"Foundation checkpoint mismatch: missing={missing}, unexpected={unexpected}")
-            adapter_state = adapter.get("lora_ema", {})
             expected_lora = {name for name in dit.state_dict() if "_lora_" in name}
-            if set(adapter_state) != expected_lora:
-                absent = sorted(expected_lora - set(adapter_state))
-                extra = sorted(set(adapter_state) - expected_lora)
-                raise ValueError(f"Adapter keys mismatch; missing={absent[:8]}, extra={extra[:8]}")
+            states = [adapter.get("lora_ema", {}) for adapter in adapters]
+            for adapter_rel, adapter_state in zip(adapter_rels, states):
+                if set(adapter_state) != expected_lora:
+                    absent = sorted(expected_lora - set(adapter_state))
+                    extra = sorted(set(adapter_state) - expected_lora)
+                    raise ValueError(
+                        f"Adapter {Path(adapter_rel).name} keys mismatch; "
+                        f"missing={absent[:8]}, extra={extra[:8]}"
+                    )
+            merged_state = {}
+            for name in expected_lora:
+                factors = []
+                for adapter, adapter_state, weight in zip(adapters, states, adapter_weights):
+                    factor = adapter_state[name].float()
+                    if name.endswith("_lora_B"):
+                        factor = factor * (float(adapter["alpha"]) / int(adapter["rank"])) * weight
+                    factors.append(factor)
+                dim = 0 if name.endswith("_lora_A") else 1
+                merged_state[name] = torch.cat(factors, dim=dim)
+            adapter_state = merged_state
             loaded = dit.load_state_dict(adapter_state, strict=False)
             if loaded.unexpected_keys:
                 raise ValueError(f"Unexpected adapter keys: {loaded.unexpected_keys}")
@@ -181,16 +303,21 @@ def _load_model(base_rel: str, adapter_rel: str | None, preset_name: str):
         vae.to(DEVICE).eval()
         sc = CONFIG["Scheduler"]
         scheduler = LinearNoiseScheduler(sc["num_timesteps"], sc["beta_start"], sc["beta_end"])
-        result = (dit, vae, scheduler, f"{base_path.name}" + (f" + {Path(adapter_rel).name}" if adapter_rel else ""))
+        if len(adapter_rels) == 2:
+            adapter_label = (f"{Path(adapter_rels[0]).name} ({adapter_weights[0]:.0%}) + "
+                             f"{Path(adapter_rels[1]).name} ({adapter_weights[1]:.0%})")
+        else:
+            adapter_label = Path(adapter_rels[0]).name if adapter_rels else ""
+        result = (dit, vae, scheduler, f"{base_path.name}" + (f" + {adapter_label}" if adapter_label else ""))
         MODEL_CACHE[key] = result
         return result
 
 
-def _rasterize_geometry(geometry_ops: list[dict]) -> np.ndarray:
+def _rasterize_geometry(geometry_ops: list[dict], initial_mask: np.ndarray | None = None) -> np.ndarray:
     axis = np.linspace(0.0, 1.0, GRID)
     xx, yy = np.meshgrid(axis, axis)
     points = np.column_stack((xx.ravel(), yy.ravel()))
-    mask = np.zeros((GRID, GRID), dtype=bool)
+    mask = np.zeros((GRID, GRID), dtype=bool) if initial_mask is None else np.asarray(initial_mask, dtype=bool).copy()
     spacing = 1.0 / (GRID - 1)
     for geometry_op in geometry_ops:
         if geometry_op.get("type") == "polygon":
@@ -227,12 +354,14 @@ def _rasterize_geometry(geometry_ops: list[dict]) -> np.ndarray:
     return mask
 
 
-def _boundary_labels(mask: np.ndarray, strokes: list[dict], brush_pixels: int) -> tuple[np.ndarray, float]:
+def _boundary_labels(mask: np.ndarray, strokes: list[dict], brush_pixels: int,
+                     initial_labels: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     edge = mask & ~binary_erosion(mask)
     if not edge.any():
         raise ValueError("Could not find a geometry boundary")
-    labels = np.zeros((GRID, GRID), dtype=np.uint8)
-    painted = np.zeros((GRID, GRID), dtype=np.uint8)
+    labels = (np.zeros((GRID, GRID), dtype=np.uint8) if initial_labels is None
+              else np.asarray(initial_labels, dtype=np.uint8).copy())
+    labels[~edge] = 0
     brush_width = max(1, int(round(2 * brush_pixels)))
     for stroke in strokes:
         label = int(stroke.get("label", 0))
@@ -241,8 +370,11 @@ def _boundary_labels(mask: np.ndarray, strokes: list[dict], brush_pixels: int) -
             continue
         canvas = Image.new("L", (GRID, GRID), 0)
         draw = ImageDraw.Draw(canvas)
+        # Geometry arrays use row 0 for y=0. The editor points are already
+        # expressed in physical coordinates (y=0 at the bottom), so do not
+        # flip y when rasterizing strokes into the geometry mask's coordinates.
         xy = [(int(round(float(p[0]) * (GRID - 1))),
-               int(round((1.0 - float(p[1])) * (GRID - 1)))) for p in points]
+               int(round(float(p[1]) * (GRID - 1)))) for p in points]
         if len(xy) == 1:
             x, y = xy[0]
             r = max(1, brush_width // 2)
@@ -253,15 +385,15 @@ def _boundary_labels(mask: np.ndarray, strokes: list[dict], brush_pixels: int) -
             for x, y in (xy[0], xy[-1]):
                 draw.ellipse((x-r, y-r, x+r, y+r), fill=255)
         paint_mask = np.asarray(canvas) > 0
-        painted[paint_mask & edge] = label
-    source = edge & (painted > 0)
-    if not source.any():
-        raise ValueError("Paint at least one boundary segment with label 1, 2, 3, or 4")
-    edge_yx = np.column_stack(np.where(edge))
-    source_yx = np.column_stack(np.where(source))
-    nearest = cKDTree(source_yx).query(edge_yx, k=1)[1]
-    labels[edge] = painted[source][nearest]
-    coverage = float(source.sum() / edge.sum())
+        # A stroke labels only nearby edge pixels. The previous global
+        # nearest-label transfer could turn one short stroke into labels on
+        # distant, unrelated walls. Unpainted boundary defaults to no-slip.
+        labels[edge & paint_mask] = label
+    painted_edge = edge & (labels > 0)
+    if not painted_edge.any() and initial_labels is None:
+        raise ValueError("Paint on or within the brush radius of a geometry edge")
+    labels[edge & (labels == 0)] = 1
+    coverage = float(painted_edge.sum() / edge.sum())
     return labels, coverage
 
 
@@ -295,7 +427,7 @@ def _sample(dit, vae, scheduler, labels, mask, physics_dataset: str, reynolds: f
                 xt, _ = scheduler.ddpm_step(xt, pred, t)
             xt = xt * latent_mask
         decoded = vae.decode(xt)[0].float().cpu().numpy()
-    stats = CONFIG["Stats"][physics_dataset]
+    stats = CONFIG["Stats"][_dataset_meta(physics_dataset)]
     fields = []
     for plane, key in enumerate(("U", "V", "P")):
         lo, hi = stats[f"{key}_CLIP_MIN"], stats[f"{key}_CLIP_MAX"]
@@ -304,10 +436,18 @@ def _sample(dit, vae, scheduler, labels, mask, physics_dataset: str, reynolds: f
     return tuple(fields)
 
 
-def _plot_field(field: np.ndarray, title: str, cmap: str) -> str:
+def _plot_field(field: np.ndarray, title: str, cmap: str,
+                velocity: tuple[np.ndarray, np.ndarray] | None = None) -> str:
     fig, ax = plt.subplots(figsize=(6.0, 5.0), dpi=120)
     axis = np.linspace(0, 1, GRID)
     image = ax.contourf(axis, axis, field, levels=64, cmap=cmap)
+    if velocity is not None:
+        u, v = velocity
+        ax.streamplot(
+            axis, axis, np.ma.masked_invalid(u), np.ma.masked_invalid(v),
+            density=1.0, color="#162b3a", linewidth=0.65, arrowsize=0.8,
+            minlength=0.08, zorder=4,
+        )
     fig.colorbar(image, ax=ax, shrink=0.88)
     ax.set_aspect("equal")
     ax.set_xlabel("x / domain length")
@@ -320,18 +460,83 @@ def _plot_field(field: np.ndarray, title: str, cmap: str) -> str:
     return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
+def _plot_boundary_conditions(mask: np.ndarray, labels: np.ndarray) -> str:
+    """Plot classified fluid-boundary pixels with a legend for each BC class."""
+    colors = {1: "#4696de", 2: "#55d6be", 3: "#ffba54", 4: "#f06470"}
+    names = {1: "No slip", 2: "Inlet", 3: "Outlet", 4: "Moving wall"}
+    edge = mask & ~binary_erosion(mask)
+
+    fig, ax = plt.subplots(figsize=(6.0, 5.0), dpi=120)
+    axis = np.linspace(0.0, 1.0, GRID)
+    ax.contourf(axis, axis, mask.astype(np.uint8), levels=[-0.5, 0.5, 1.5],
+                colors=["#f2f5f7", "#dce8ee"])
+    for class_id in (1, 4, 2, 3):
+        rows, cols = np.where(edge & (labels == class_id))
+        if len(rows):
+            ax.scatter(axis[cols], axis[rows], s=7, c=colors[class_id],
+                       marker="s", linewidths=0, zorder=3)
+
+    handles = [Line2D([0], [0], marker="o", linestyle="none", color="none",
+                      markerfacecolor=colors[class_id], markeredgecolor="none",
+                      markersize=7, label=names[class_id])
+               for class_id in (1, 4, 2, 3)]
+    ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 1.16),
+              ncol=4, frameon=False, fontsize=9, handletextpad=0.35,
+              columnspacing=1.0)
+    ax.set_aspect("equal")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_xlabel("x / domain length")
+    ax.set_ylabel("y / domain height")
+    ax.set_title("Boundary labels on the fluid edge")
+    fig.tight_layout(rect=(0, 0, 1, 0.91))
+    stream = io.BytesIO()
+    fig.savefig(stream, format="png", bbox_inches="tight")
+    plt.close(fig)
+    return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def _derived_fields(u: np.ndarray, v: np.ndarray, p: np.ndarray, mask: np.ndarray,
+                    reynolds: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute speed and steady incompressible Navier–Stokes diagnostics."""
+    # Extend fluid values through the solid while differentiating so the outer
+    # mask edge does not create artificial jumps from NaNs to zero.
+    nearest = distance_transform_edt(~mask, return_distances=False, return_indices=True)
+    uf, vf, pf = (np.where(mask, field, field[tuple(nearest)]) for field in (u, v, p))
+    spacing = 1.0 / (GRID - 1)
+    du_dy, du_dx = np.gradient(uf, spacing, spacing)
+    dv_dy, dv_dx = np.gradient(vf, spacing, spacing)
+    dp_dy, dp_dx = np.gradient(pf, spacing, spacing)
+    lap_u = np.gradient(du_dx, spacing, axis=1) + np.gradient(du_dy, spacing, axis=0)
+    lap_v = np.gradient(dv_dx, spacing, axis=1) + np.gradient(dv_dy, spacing, axis=0)
+    # Residuals use the dimensionless steady momentum equations:
+    # u·∇u + ∇p - (1/Re)∇²u = 0.
+    rx = uf * du_dx + vf * du_dy + dp_dx - lap_u / reynolds
+    ry = uf * dv_dx + vf * dv_dy + dp_dy - lap_v / reynolds
+    residual_mask = binary_erosion(mask, iterations=2)
+    return (
+        np.where(mask, np.hypot(u, v), np.nan).astype(np.float32),
+        np.where(mask, dv_dx + du_dy, np.nan).astype(np.float32),
+        np.where(residual_mask, rx, np.nan).astype(np.float32),
+        np.where(residual_mask, ry, np.nan).astype(np.float32),
+    )
+
+
 def _simulate(payload: dict) -> dict:
     geometry_ops = payload.get("geometry_ops", [])
     strokes = payload.get("strokes", [])
     physics_dataset = payload.get("physics_dataset")
     base_rel = payload.get("base_model")
-    adapter_rel = payload.get("adapter") or None
+    adapter_rels = [item for item in (payload.get("adapter"), payload.get("adapter_2")) if item]
+    adapter_mix = float(payload.get("adapter_mix", 0.5))
     preset_name = payload.get("preset")
     reynolds = float(payload.get("reynolds", 0))
     steps = int(payload.get("steps", 50))
     seed = int(payload.get("seed", 0))
     solver = payload.get("solver", "ddim")
     brush_pixels = int(payload.get("brush_pixels", 5))
+    dataset_case = payload.get("dataset_case") or None
+    show_streamlines = bool(payload.get("show_streamlines", False))
     if physics_dataset not in CONFIG["Datasets"]:
         raise ValueError("Select a configured physics dataset")
     if not base_rel:
@@ -344,26 +549,43 @@ def _simulate(payload: dict) -> dict:
         raise ValueError("DDIM steps must be between 2 and 1000")
     if solver not in ("ddim", "ddpm"):
         raise ValueError("Solver must be DDIM or DDPM")
-    if not geometry_ops:
-        raise ValueError("Draw at least one polygon or rectangle geometry operation")
-
-    mask = _rasterize_geometry(geometry_ops)
-    labels, coverage = _boundary_labels(mask, strokes, brush_pixels)
-    dit, vae, scheduler, model_label = _load_model(base_rel, adapter_rel, preset_name)
+    if dataset_case:
+        base_mask, base_labels, _ = _load_dataset_case(physics_dataset, dataset_case, seed)
+        mask = _rasterize_geometry(geometry_ops, initial_mask=base_mask)
+        labels, coverage = _boundary_labels(mask, strokes, brush_pixels, initial_labels=base_labels)
+    else:
+        if not geometry_ops:
+            raise ValueError("Draw geometry or load a mesh and boundary map from a dataset case")
+        mask = _rasterize_geometry(geometry_ops)
+        labels, coverage = _boundary_labels(mask, strokes, brush_pixels)
+    dit, vae, scheduler, model_label = _load_model(base_rel, adapter_rels, adapter_mix, preset_name)
     u, v, p = _sample(dit, vae, scheduler, labels, mask, physics_dataset,
                       reynolds, steps, seed, solver)
+    speed, divergence, x_momentum_residual, y_momentum_residual = _derived_fields(
+        u, v, p, mask, reynolds
+    )
+    momentum_residual_magnitude = np.hypot(x_momentum_residual, y_momentum_residual).astype(np.float32)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     result_id = uuid.uuid4().hex
     result_path = RESULTS_DIR / f"{result_id}.npz"
     axis = np.linspace(0, 1, GRID, dtype=np.float32)
     np.savez_compressed(result_path, x=axis, y=axis, mask=mask.astype(np.uint8),
-                        boundary_type=labels, u=u, v=v, p=p,
+                        boundary_type=labels, u=u, v=v, p=p, velocity_magnitude=speed,
+                        divergence=divergence, x_momentum_residual=x_momentum_residual,
+                        y_momentum_residual=y_momentum_residual,
+                        total_momentum_residual_magnitude=momentum_residual_magnitude,
                         reynolds=np.float32(reynolds), physics_dataset=physics_dataset)
     plots = {
-        "u": _plot_field(u, "Predicted u velocity", "turbo"),
-        "v": _plot_field(v, "Predicted v velocity", "turbo"),
-        "p": _plot_field(p, "Predicted pressure", "coolwarm"),
+        "boundary_conditions": _plot_boundary_conditions(mask, labels),
+        "u": _plot_field(u, "Predicted u velocity", "turbo", (u, v) if show_streamlines else None),
+        "v": _plot_field(v, "Predicted v velocity", "turbo", (u, v) if show_streamlines else None),
+        "speed": _plot_field(speed, "Velocity magnitude", "turbo", (u, v) if show_streamlines else None),
+        "p": _plot_field(p, "Predicted pressure", "coolwarm", (u, v) if show_streamlines else None),
+        "divergence": _plot_field(divergence, "Velocity divergence", "coolwarm"),
+        "x_momentum_residual": _plot_field(x_momentum_residual, "X momentum residual", "coolwarm"),
+        "y_momentum_residual": _plot_field(y_momentum_residual, "Y momentum residual", "coolwarm"),
+        "momentum_residual_magnitude": _plot_field(momentum_residual_magnitude, "Total momentum residual magnitude", "magma"),
     }
     return {
         "plots": plots,
@@ -373,6 +595,8 @@ def _simulate(payload: dict) -> dict:
         "physics_dataset": physics_dataset,
         "reynolds": reynolds,
         "boundary_coverage": coverage,
+        "dataset_case": dataset_case,
+        "streamlines": show_streamlines,
         "solver": solver.upper(),
         "steps": steps if solver == "ddim" else scheduler.num_timesteps,
     }
@@ -393,6 +617,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", (UI_DIR / "index.html").read_bytes())
         elif parsed.path == "/api/catalog":
             self._send(200, "application/json", json.dumps(_catalog()).encode())
+        elif parsed.path == "/api/cases":
+            try:
+                dataset = parse_qs(parsed.query).get("dataset", [""])[0]
+                self._send(200, "application/json", json.dumps({"cases": _dataset_cases(dataset)}).encode())
+            except Exception as exc:
+                self._send(400, "application/json", json.dumps({"error": str(exc)}).encode())
         elif parsed.path.startswith("/download/"):
             name = Path(unquote(parsed.path.removeprefix("/download/"))).name
             path = (RESULTS_DIR / name).resolve()
@@ -404,7 +634,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send(404, "text/plain", b"Not found")
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/simulate":
+        route = urlparse(self.path).path
+        if route not in ("/api/simulate", "/api/load-case"):
             self._send(404, "text/plain", b"Not found")
             return
         try:
@@ -412,8 +643,17 @@ class RequestHandler(BaseHTTPRequestHandler):
             if length <= 0 or length > 2_000_000:
                 raise ValueError("Invalid request size")
             payload = json.loads(self.rfile.read(length))
-            with INFERENCE_LOCK:
-                response = _simulate(payload)
+            if route == "/api/load-case":
+                with INFERENCE_LOCK:
+                    mask, labels, reynolds = _load_dataset_case(
+                        payload.get("dataset", ""), payload.get("case", ""),
+                        int(payload.get("seed", 0)),
+                    )
+                response = {"mask": mask.astype(np.uint8).ravel().tolist(),
+                            "boundary_type": labels.ravel().tolist(), "reynolds": reynolds}
+            else:
+                with INFERENCE_LOCK:
+                    response = _simulate(payload)
             self._send(200, "application/json", json.dumps(response).encode())
         except Exception as exc:
             self._send(400, "application/json", json.dumps({"error": str(exc)}).encode())

@@ -107,8 +107,9 @@ def decode_losses(x0_pred, vae, wall, mask, tgt, ds_id, stats):
 
 @torch.no_grad()
 def decode_to_fields(vae, z0, mask_px, meta):
-    """Decode a latent and return physical u, v, p with NaN outside the domain.
-    z0 (1,C,h,w); mask_px (H,W) or (1,H,W). Denormalise FIRST, then set NaN."""
+    """Decode a latent into u, v, and pressure targets, with NaN outside the domain.
+    z0 (1,C,h,w); mask_px (H,W) or (1,H,W). Pressure remains in the dataset's
+    legacy Pa representation."""
     s = config["Stats"][meta]
     d = vae.decode(z0)                                         # (1,3,H,W), normalised
     m = mask_px.reshape(1, 1, *mask_px.shape[-2:]).bool().to(d.device)

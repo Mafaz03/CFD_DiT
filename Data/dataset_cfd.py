@@ -24,15 +24,21 @@ from scipy.ndimage import binary_erosion
 def to_unit_range(x, lo, hi, **kwargs):   return 2.0 * (x - lo) / (hi - lo) - 1.0
 def from_unit_range(y, lo, hi, **kwargs): return (y + 1.0) / 2.0 * (hi - lo) + lo
 
-def normalise_case(u, v, p, re, rho=1000.0):
+def normalise_case(u, v, p, re, rho=1000.0, mask=None):
     """Per-case nondimensionalisation from the raw mesh nodes only."""
-    U_ref = np.percentile(np.hypot(u, v), 99.9)   # velocity scale: robust peak speed
-    p_ref = np.median(p)                          # pressure datum (a constant offset is free)
+    valid = np.ones(np.shape(u), dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    valid &= np.isfinite(u) & np.isfinite(v) & np.isfinite(p)
+    if not valid.any():
+        raise ValueError("Cannot nondimensionalise a case with no valid fluid cells")
+    U_ref = np.percentile(np.hypot(u[valid], v[valid]), 99.9)  # robust peak speed
+    p_ref = np.median(p[valid])                                # arbitrary pressure datum
 
     u_nd = u / U_ref                              # divide only; never subtract a mean
     v_nd = v / U_ref
     # blended scale: viscous at low Re, inertial at high Re
     p_nd = (p - p_ref) / (rho * U_ref**2) * (re / (1.0 + re))
+    if not np.isfinite(U_ref) or U_ref <= 0:
+        raise ValueError("Cannot nondimensionalise a case with zero or invalid velocity scale")
     return u_nd, v_nd, p_nd
 
 
@@ -197,7 +203,7 @@ class dataset_csv(Dataset):
                 boundary_type = np.roll(boundary_type, shift=(dy, dx), axis=(0, 1))
                 x_grid = np.roll(x_grid, shift=(dy, dx), axis=(0, 1))
                 y_grid = np.roll(y_grid, shift=(dy, dx), axis=(0, 1))
-
+        # import pdb; pdb.set_trace();
         number = self.re_json[selected.stem]
 
         sample = (
@@ -221,16 +227,17 @@ class dataset_csv(Dataset):
         return sample
 
 
-def compute_residuals(u, v, P, Re, p_blend=False):
+def compute_residuals(u, v, P, Re, p_blend=False, dx=None, dy=None):
     """
     u, v, P: nondimensional fields (output of normalise_case, then from_unit_range).
-    Grid is the domain scaled to [0,1], so lengths are in domain units.
+    dx and dy are grid spacings in the same nondimensional length units as
+    the fields. If omitted, the grid is assumed to span [0,1] in each axis.
     p_blend=False: P was scaled as (p - p_ref)/(rho U^2)            (use for Lid_Driven)
     p_blend=True : P was scaled with the extra Re/(1+Re) factor     (matches the blended normalise_case)
     """
     H, W = u.shape
-    dx = 1.0 / (W - 1)
-    dy = 1.0 / (H - 1)
+    dx = 1.0 / (W - 1) if dx is None else float(dx)
+    dy = 1.0 / (H - 1) if dy is None else float(dy)
 
     # First derivatives (np.gradient returns d/d(axis0)=y first, then d/d(axis1)=x)
     du_dy, du_dx = np.gradient(u, dy, dx)
@@ -253,23 +260,24 @@ def compute_residuals(u, v, P, Re, p_blend=False):
 
 if __name__ == "__main__":
 
-    dataset = dataset_csv(folder="Data/Problems/Flow_Past_Cylinder_domain", meta="Flow_Past_Cylinder")
+    topic = "Inlet_Outlet"
+
+    re_map = json.load(open(f"{ROOT}/Data/Problems/{topic}.json"))
+    print(re_map)
+    folder = Path(f"{ROOT}/Data/Problems/{topic}_domain")          # raw CSVs, not the _domain ones
+    print(folder)
+    
+
+    dataset = dataset_csv(folder=f"Data/Problems/{topic}_domain", meta=topic, include_boundary_type=True)
 
     cfg = config["Stats"][dataset.meta]
 
-    dataloader = DataLoader(
-        dataset,
-        batch_size=10,
-        shuffle=True
-    )
-
-    folder = Path(f"{ROOT}/Data/Problems/Flow_Past_Cylinder")          # raw CSVs, not the _domain ones
-    re_map = json.load(open(f"{ROOT}/Data/Problems/Flow_Past_Cylinder.json"))
-
+    
     rows = []
     for f in sorted(folder.glob("*.csv")):
         df = pd.read_csv(f).dropna(subset=["u (m/s)", "v (m/s)", "p (Pa)"])
         u, v, p = (df[c].to_numpy(float) for c in ("u (m/s)", "v (m/s)", "p (Pa)"))
+        # import pdb; pdb.set_trace();
         re = float(re_map[f.stem])
 
         u_nd, v_nd, p_nd = normalise_case(u, v, p, re)
@@ -280,48 +288,64 @@ if __name__ == "__main__":
     out = pd.DataFrame(rows, columns=["Re", "p_0.5", "p_50", "p_99.5", "speed_99.5"]).sort_values("Re")
     print(out.to_string(index=False))
 
-    for _ in range(10):
-        uvp_grid, number, mask, wall_mask, uv_mask = next(iter(dataloader))
-
-        u = uvp_grid[0, 0].numpy()
-        v = uvp_grid[0, 1].numpy()
-        P = uvp_grid[0, 2].numpy()
+    for case_index in range(min(10, len(dataset))):
+        selected = dataset.all_pths[case_index]
+        uvp_grid, number, mask, wall_mask, uv_mask, boundary_type = dataset[case_index]
 
         u = from_unit_range(
-            uvp_grid[0, 0].numpy(),
+            uvp_grid[0],
             cfg["U_CLIP_MIN"],
             cfg["U_CLIP_MAX"]
         )
 
         v = from_unit_range(
-            uvp_grid[0, 1].numpy(),
+            uvp_grid[1],
             cfg["V_CLIP_MIN"],
             cfg["V_CLIP_MAX"]
         )
 
         P = from_unit_range(
-            uvp_grid[0, 2].numpy(),
+            uvp_grid[2],
             cfg["P_CLIP_MIN"],
             cfg["P_CLIP_MAX"]
         )
-        
-        print((number * cfg["Re_Std"]) + cfg["Re_Mean"], P.min(), P.max())
 
-        m = mask[0].numpy()
-        w_m = wall_mask[0].numpy()
+        Re = float(number * cfg["Re_Std"] + cfg["Re_Mean"])
+        print(Re, P.min(), P.max())
+
+        m = mask
+        w_m = wall_mask
 
         mag = np.sqrt(u**2 + v**2)
 
 
         # Physics residuals
 
-        dx = 1.0 / (u.shape[1] - 1)
-        dy = 1.0 / (u.shape[0] - 1)
-
-        Re = number[0].item() * cfg["Re_Std"] + cfg["Re_Mean"]
-
-        # Compute nondimensional residuals
-        div, Rx, Ry = compute_residuals(u, v, P, Re=Re)
+        # Residuals use nondimensional fields and the actual Wall_Bump aspect
+        # ratio. Dataset coordinates span the longer physical side on [0,1].
+        raw_path = folder / f"{selected.stem}.csv"
+        raw = pd.read_csv(raw_path)
+        raw = raw.dropna(subset=["x", "y", "u (m/s)", "v (m/s)", "p (Pa)"])
+        x_raw = raw["x"].to_numpy(float)
+        y_raw = raw["y"].to_numpy(float)
+        length_scale = max(np.ptp(x_raw), np.ptp(y_raw))
+        # In these curved meshes, only one cell may lie at the exact maximum
+        # x. Infer the regular vertical cell-centre rows from repeated y values
+        # across the mesh, then add half a cell above the top row (the bottom
+        # wall is at y=0).
+        y_rounded = np.round(y_raw, decimals=8)
+        y_counts = pd.Series(y_rounded).value_counts()
+        common_y = np.sort(y_counts[y_counts >= 0.5 * y_counts.max()].index.to_numpy())
+        if common_y.size < 2:
+            raise ValueError(f"Cannot infer vertical mesh spacing from {raw_path}")
+        cell_dy = float(np.median(np.diff(common_y)))
+        channel_height = float(common_y[-1] + 0.5 * cell_dy)
+        dx_nd = length_scale / channel_height / (u.shape[1] - 1)
+        dy_nd = length_scale / channel_height / (u.shape[0] - 1)
+        u_nd, v_nd, p_nd = normalise_case(u, v, P, Re, mask=m > 0.5)
+        div, Rx, Ry = compute_residuals(
+            u_nd, v_nd, p_nd, Re=Re, p_blend=True, dx=dx_nd, dy=dy_nd
+        )
 
         # Exclude boundary cells and their immediate neighbours
         # to avoid derivatives crossing the domain boundary
@@ -380,12 +404,13 @@ if __name__ == "__main__":
         axes[1, 1].set_aspect("equal")
         fig.colorbar(cf, ax=axes[1, 1])
 
-        cf = axes[1, 2].contourf(X, Y, w_m, levels=[0, 0.5, 1], cmap="jet")
-        axes[1, 2].set_title("No slip")
-        axes[1, 2].set_aspect("equal")
-        fig.colorbar(cf, ax=axes[1, 2])
+        for code, marker, label, size in [(1, "x", "wall", 2), (2, "o", "inlet", 10), (3, "s", "outlet", 2), (4, "^", "moving wall", 2)]:
+            rr, cc = np.where((boundary_type == code) & (m > 0.5))
+            axes[1, 2].scatter(cc / (m.shape[1]-1), rr / (m.shape[0]-1), marker=marker, label=label, s=size)
 
-        axes[1, 2].axis("off")
+        axes[1, 2].set_title("Boundary types")
+        axes[1, 2].set_aspect("equal")
+        axes[1, 2].legend(title="Boundary type", loc="best", fontsize=8)
 
 
         # Divergence
@@ -397,7 +422,7 @@ if __name__ == "__main__":
         )
 
         axes[2, 0].set_title(
-            f"Divergence\nMean |∇·u| = {div_median:.5f}"
+            f"Divergence\nMedian |∇·u| = {div_median:.5f}"
         )
 
         axes[2, 0].set_aspect("equal")
@@ -413,7 +438,7 @@ if __name__ == "__main__":
         )
 
         axes[2, 1].set_title(
-            f"X-Momentum Residual\nMean |Rx| = {Rx_median:.5f}"
+            f"X-Momentum Residual\nMedian |Rx| = {Rx_median:.5f}"
         )
 
         axes[2, 1].set_aspect("equal")
@@ -427,7 +452,7 @@ if __name__ == "__main__":
         )
 
         axes[2, 2].set_title(
-            f"Y-Momentum Residual\nMean |Ry| = {Ry_median:.5f}"
+            f"Y-Momentum Residual\nMedian |Ry| = {Ry_median:.5f}"
         )
 
         axes[2, 2].set_aspect("equal")

@@ -17,8 +17,6 @@ try:
     from Data.geometry import alpha_shape_triangulation
 except ModuleNotFoundError:  # direct execution as `python Data/dataset_creation.py`
     from geometry import alpha_shape_triangulation
-
-
 ROOT = Path(__file__).resolve().parent.parent
 with open(f"{ROOT}/config/config.json", "r") as file:
     config = json.load(file)
@@ -163,20 +161,38 @@ def create():
         "--boundary_simplify_pixels", default=2.0, type=float,
         help="boundary simplification tolerance in grid pixels (default: 2.0)",
     )
+    parser.add_argument(
+        "--alpha", default=3.0, type=float,
+        help="local-spacing cutoff for rejecting triangles (increase for highly elongated meshes)",
+    )
+    parser.add_argument(
+        "--skip_existing", action="store_true",
+        help="skip non-empty output CSVs already present in the *_domain folder",
+    )
 
     args = parser.parse_args()
 
     with open(args.json_file, "r") as f:
         re_mapping = json.load(f)
 
-    files = os.listdir(f"{ROOT}/{args.folder}")
+    input_dir = ROOT / args.folder
+    output_dir = ROOT / f"{args.folder}_domain"
+    files = os.listdir(input_dir)
+    processed_count = 0
     for file in tqdm(files):
         file = Path(file)
         if file.suffix.lower() == '.csv':
 
+            output_csv = output_dir / file.name
+            if args.skip_existing and output_csv.is_file() and output_csv.stat().st_size > 100:
+                with output_csv.open("rb") as output_file:
+                    complete_output = sum(1 for _ in output_file) == args.grid_per_axis ** 2 + 1
+                if complete_output:
+                    continue
+
             re = float(re_mapping[file.stem])
 
-            df = pd.read_csv(f"{ROOT}/{args.folder}/{file}")
+            df = pd.read_csv(input_dir / file)
 
             if args.length_cap:
                 df = df[df["x"] <= args.length_cap]
@@ -239,7 +255,7 @@ def create():
 
             y_scaled = y_scaled + args.shift_up
             (U, V, P), geometry_mask = interp_on_grid(
-                x_scaled, y_scaled, [u, v, p], X, Y, alpha=3,
+                x_scaled, y_scaled, [u, v, p], X, Y, alpha=args.alpha,
                 boundary_simplify_pixels=args.boundary_simplify_pixels,
             )
 
@@ -290,16 +306,35 @@ def create():
                 "u (m/s)": U.flatten(),
                 "v (m/s)": V.flatten(),
                 "p (Pa)": P.flatten(),
+                "Re": np.full(X.size, re),
                 "mask": mask.flatten(),
                 "boundary_type": boundary_grid.flatten()
             })
-            os.makedirs(f"{ROOT}/{args.folder}_domain", exist_ok=True)
-            new_df.to_csv(f"{ROOT}/{args.folder}_domain/{file.stem}.csv")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            temp_csv = output_csv.with_suffix(output_csv.suffix + ".tmp")
+            new_df.to_csv(temp_csv)
+            temp_csv.replace(output_csv)
+            processed_count += 1
+
+    if processed_count == 0:
+        print(f"No new CSVs processed for {args.meta}; existing outputs were kept.")
+        return
 
     fig, axes = plt.subplots(1, 5, figsize=(12, 5))
     a = axes[0].contourf(X, Y, U, levels=50, cmap="jet")
     plt.colorbar(a)
-    axes[0].set_title("u velocity")
+    moving_wall = boundary_grid == 4
+    if moving_wall.any():
+        rows, cols = np.where(moving_wall)
+        stride = max(1, len(rows) // 12)
+        axes[0].quiver(
+            X[rows[::stride], cols[::stride]], Y[rows[::stride], cols[::stride]],
+            np.full(len(rows[::stride]), -0.5), np.zeros(len(rows[::stride])),
+            color="white", angles="xy", scale_units="xy", scale=5, width=0.006,
+        )
+        axes[0].set_title("u velocity; arrows show moving lid (-0.5 m/s)")
+    else:
+        axes[0].set_title("u velocity")
     axes[0].set_aspect("equal")
 
     a = axes[1].contourf(X, Y, V, levels=50, cmap="jet")
@@ -313,7 +348,7 @@ def create():
     axes[2].set_aspect("equal")
 
     a = axes[3].contourf(X, Y, P, levels=50, cmap="jet")
-    axes[3].set_title("Pressure")
+    axes[3].set_title("Pressure (Pa)")
     plt.colorbar(a)
     axes[3].set_aspect("equal")
 

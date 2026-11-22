@@ -17,10 +17,14 @@ from tqdm import tqdm
 import pandas as pd
 from scipy.interpolate import griddata
 import matplotlib.ticker as tkr
+import json
 
 from DDPM import LinearNoiseScheduler
 from DiT_model import DiT
 from VAE import VAE
+
+with open(ROOT / "config" / "config.json", "r") as _config_file:
+    config = json.load(_config_file)
 
 
 
@@ -199,6 +203,8 @@ def predict(dit, vae, scheduler,
  
         fig, axes = plt.subplots(1, 6, figsize=(30, 5))
  
+        requested_meta = kwargs.get("meta")
+        stats_meta = config["Datasets"].get(requested_meta, {}).get("meta", requested_meta)
         panels = [
             (u,            "u (m/s)",  "jet"),
             (v,            "v (m/s)",  "jet"),

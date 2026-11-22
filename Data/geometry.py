@@ -46,5 +46,9 @@ def alpha_shape_triangulation(points: np.ndarray, alpha: float = 3.0) -> mtri.Tr
     reject = (np.maximum.reduce((a, b, c)) > alpha * local_spacing) | (
         circumradius > alpha * local_spacing
     )
+    if np.all(reject):
+        raise ValueError(
+            f"alpha={alpha:g} rejected every triangle; increase alpha for this point-cloud aspect ratio"
+        )
     tri.set_mask(reject)
     return tri

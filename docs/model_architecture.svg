@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="900" viewBox="0 0 1500 900">
+<defs><marker id="a" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0L9 4.5 0 9z" fill="#222"/></marker><style>
+ text{font-family:Arial,Helvetica,sans-serif;fill:#111}.title{font-size:27px;font-weight:bold}.label{font-size:17px}.small{font-size:14px}.tiny{font-size:12px}.box{stroke:#222;stroke-width:1.4}.arr{fill:none;stroke:#222;stroke-width:1.6;marker-end:url(#a)}.skip{fill:none;stroke:#555;stroke-width:1.3;marker-end:url(#a)}
+</style></defs>
+<rect width="1500" height="900" fill="#fff"/>
+<text x="55" y="55" class="title">Conditional latent diffusion model for CFD fields</text>
+<text x="55" y="82" class="small">A DiT denoiser predicts noise in the VAE latent space, conditioned on boundary geometry, Reynolds number, timestep and dataset.</text>
+
+<!-- main pipeline -->
+<text x="62" y="145" class="small">Training path</text>
+<rect x="55" y="170" width="150" height="115" rx="3" fill="#fff" class="box"/><text x="130" y="204" text-anchor="middle" class="label">CFD field</text><text x="130" y="231" text-anchor="middle" class="small">(u, v, p)</text><text x="130" y="258" text-anchor="middle" class="tiny">256 × 256</text>
+<path d="M205 227H245" class="arr"/>
+<rect x="250" y="170" width="170" height="115" rx="3" fill="#f4cccc" class="box"/><text x="335" y="204" text-anchor="middle" class="label">Frozen VAE</text><text x="335" y="231" text-anchor="middle" class="small">encode</text><text x="335" y="258" text-anchor="middle" class="tiny">z₀: 4 × 32 × 32</text>
+<path d="M420 227H470" class="arr"/>
+<rect x="475" y="170" width="190" height="115" rx="3" fill="#ffe599" class="box"/><text x="570" y="204" text-anchor="middle" class="label">Add noise</text><text x="570" y="231" text-anchor="middle" class="small">zₜ = √α̅ₜ z₀ + √(1−α̅ₜ) ε</text><text x="570" y="258" text-anchor="middle" class="tiny">sample t and ε</text>
+<path d="M665 227H725" class="arr"/>
+<rect x="730" y="170" width="180" height="115" rx="3" fill="#d9ead3" class="box"/><text x="820" y="204" text-anchor="middle" class="label">DiT denoiser</text><text x="820" y="231" text-anchor="middle" class="small">ε̂θ(zₜ, t, c)</text><text x="820" y="258" text-anchor="middle" class="tiny">12 transformer blocks</text>
+<path d="M910 227H965" class="arr"/>
+<rect x="970" y="170" width="155" height="115" rx="3" fill="#cfe2f3" class="box"/><text x="1047" y="204" text-anchor="middle" class="label">Noise loss</text><text x="1047" y="235" text-anchor="middle" class="small">‖ε − ε̂‖²</text><text x="1047" y="260" text-anchor="middle" class="tiny">train DiT</text>
+
+<!-- condition rail -->
+<rect x="520" y="335" width="390" height="90" rx="3" fill="#d9d2e9" class="box"/><text x="715" y="369" text-anchor="middle" class="label">Conditioning c</text><text x="715" y="397" text-anchor="middle" class="small">boundary maps · timestep t · Reynolds number · dataset ID</text>
+<path d="M715 335V307H820V285" class="arr"/>
+<text x="65" y="372" class="small">Inference</text>
+<rect x="55" y="395" width="180" height="74" rx="3" fill="#fff" class="box"/><text x="145" y="426" text-anchor="middle" class="label">Gaussian latent</text><text x="145" y="450" text-anchor="middle" class="tiny">zT ~ N(0, I)</text>
+<path d="M235 432H280" class="arr"/><rect x="285" y="395" width="330" height="74" rx="3" fill="#d9ead3" class="box"/><text x="450" y="426" text-anchor="middle" class="label">Iterative denoising</text><text x="450" y="450" text-anchor="middle" class="tiny">DiT predicts noise → DDPM / DDIM scheduler</text>
+<path d="M615 432H665" class="arr"/><rect x="670" y="395" width="170" height="74" rx="3" fill="#f4cccc" class="box"/><text x="755" y="426" text-anchor="middle" class="label">Frozen VAE</text><text x="755" y="450" text-anchor="middle" class="tiny">decode final latent</text>
+<path d="M840 432H885" class="arr"/><rect x="890" y="395" width="190" height="74" rx="3" fill="#fff" class="box"/><text x="985" y="426" text-anchor="middle" class="label">Predicted flow</text><text x="985" y="450" text-anchor="middle" class="tiny">u, v, p · 256 × 256</text>
+
+<!-- detailed architecture lower -->
+<line x1="55" y1="510" x2="1445" y2="510" stroke="#777" stroke-width="1"/><text x="55" y="545" class="label" font-weight="bold">DiT denoiser (expanded)</text>
+<rect x="65" y="610" width="160" height="115" rx="3" fill="#d9ead3" class="box"/><text x="145" y="645" text-anchor="middle" class="label">Patchify +</text><text x="145" y="669" text-anchor="middle" class="label">linear embed</text><text x="145" y="701" text-anchor="middle" class="tiny">2 × 2 patches</text>
+<path d="M225 667H280" class="arr"/>
+<rect x="285" y="585" width="625" height="165" rx="3" fill="#f3f3f3" class="box"/><text x="597" y="613" text-anchor="middle" class="small">× 12</text>
+<rect x="320" y="628" width="245" height="85" rx="3" fill="#d9ead3" class="box"/><text x="442" y="658" text-anchor="middle" class="label">Adaptive transformer</text><text x="442" y="684" text-anchor="middle" class="small">self-attention · 8 heads</text>
+<rect x="630" y="628" width="245" height="85" rx="3" fill="#d9ead3" class="box"/><text x="752" y="658" text-anchor="middle" class="label">Adaptive transformer</text><text x="752" y="684" text-anchor="middle" class="small">feed-forward MLP</text>
+<path d="M565 670H630" class="arr"/><path d="M335 727V737H860V727" class="skip"/>
+<path d="M910 667H960" class="arr"/><rect x="965" y="610" width="190" height="115" rx="3" fill="#cfe2f3" class="box"/><text x="1060" y="645" text-anchor="middle" class="label">Output projection</text><text x="1060" y="671" text-anchor="middle" class="small">unpatchify</text><text x="1060" y="700" text-anchor="middle" class="tiny">noise estimate ε̂</text>
+
+<!-- condition encoder side -->
+<rect x="65" y="790" width="250" height="75" rx="3" fill="#d9d2e9" class="box"/><text x="190" y="820" text-anchor="middle" class="label">Boundary map encoder</text><text x="190" y="844" text-anchor="middle" class="tiny">CNN → spatial tokens + global vector</text>
+<rect x="365" y="790" width="250" height="75" rx="3" fill="#d9d2e9" class="box"/><text x="490" y="820" text-anchor="middle" class="label">Condition embeddings</text><text x="490" y="844" text-anchor="middle" class="tiny">t, Re, dataset ID → shared vector</text>
+<path d="M190 790V765H350V750" class="arr"/><path d="M490 790V770H590V750" class="arr"/>
+<text x="680" y="816" class="small">Condition vector modulates block normalization (adaLN).</text><text x="680" y="843" class="small">Boundary tokens join patch tokens at input and are re-injected at each block.</text>
+<text x="55" y="890" class="tiny">Figure 1: Architecture follows the paper-style encoder–stack–projection schematic; colors distinguish latent processing, conditioning, and outputs.</text>
+</svg>

@@ -1,9 +1,9 @@
 """
 Usage (run from CFD_DiT/training/):
     python infer.py --dataset Backward_Facing_Step --solver ddim --steps 20 --re 134
-Saves one PNG: u, v, p, divergence, momentum residual (medians in the subtitles).
+Saves one PNG: u, v, speed magnitude, p, divergence, and momentum residual.
 """
-import argparse, json, sys
+import argparse, json, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -41,19 +41,73 @@ def sample(dit, vae, scheduler, solver, steps, log_re, ds_id, cond, mask_px, dev
     if solver == "ddim":
         ts = torch.linspace(0, scheduler.num_timesteps - 1, steps).long().flip(0).tolist()
         ts.append(-1)
-    else:                                                          # ddpm: always the full chain
+    elif solver == "ddpm":                                        # ddpm: always the full chain
         ts = list(range(scheduler.num_timesteps - 1, -1, -1)) + [-1]
+    else:
+        raise ValueError(f"Unsupported solver: {solver}")
 
+    model_calls = 0
     for i in tqdm(range(len(ts) - 1)):
         t, t_prev = ts[i], ts[i + 1]
         t_b = torch.full((1,), t, device=device, dtype=torch.long)
         pred = dit(xt, t_b, n, cond, ds_id) * m
+        model_calls += 1
         if solver == "ddim":
             xt, _ = scheduler.ddim_step(xt, pred, t, t_prev, eta=0.0)
         else:
             xt, _ = scheduler.ddpm_step(xt, pred, t)
         xt = xt * m
-    return vae.decode(xt)                                          # (1,3,256,256) normalised
+    return vae.decode(xt), model_calls                             # (1,3,256,256) normalised
+
+
+@torch.no_grad()
+def sample_heun(latent_grid_size, dit, vae, device, scheduler, number,
+                num_steps=20, seed=None, cond=None, mask_px=None, ds_id=None):
+    """Sample with Heun's second-order update in the DDIM probability-flow ODE."""
+    if seed is not None:
+        torch.manual_seed(seed)
+        if device == "cuda":
+            torch.cuda.manual_seed_all(seed)
+    if cond is None or mask_px is None or ds_id is None:
+        raise ValueError("Heun sampling requires cond, mask_px, and ds_id")
+
+    cond = cond.to(device=device, dtype=torch.float32)
+    m = latent_mask_from_pixel(mask_px, (latent_grid_size, latent_grid_size))
+    xt = torch.randn((1, 4, latent_grid_size, latent_grid_size), device=device) * m
+    number_tensor = torch.as_tensor(number, dtype=torch.float32, device=device).reshape(1)
+    alphas = scheduler.alpha_cum_prod.to(device)
+    step_indices = torch.linspace(
+        scheduler.num_timesteps - 1, 0, num_steps, device=device
+    ).round().long()
+
+    total_calls = 0
+    for idx in tqdm(range(len(step_indices) - 1)):
+        t = int(step_indices[idx].item())
+        t_next = int(step_indices[idx + 1].item())
+        dt = float(t_next - t)
+        t_tensor = torch.tensor([t], device=device, dtype=torch.long)
+        t_next_tensor = torch.tensor([t_next], device=device, dtype=torch.long)
+
+        noise_t = dit(xt, t_tensor, number_tensor, cond, ds_id) * m
+        total_calls += 1
+        k1 = scheduler.ddim_ode_derivative(xt, noise_t, t)
+        xt_pred = (xt + dt * k1) * m
+
+        noise_next = dit(xt_pred, t_next_tensor, number_tensor, cond, ds_id) * m
+        total_calls += 1
+        k2 = scheduler.ddim_ode_derivative(xt_pred, noise_next, t_next)
+
+        xt = (xt + 0.5 * dt * (k1 + k2)) * m
+
+    # Convert the final noisy state to x0 at the last sampled timestep.
+    t_final = int(step_indices[-1].item())
+    t_final_tensor = torch.tensor([t_final], device=device, dtype=torch.long)
+    noise_final = dit(xt, t_final_tensor, number_tensor, cond, ds_id) * m
+    total_calls += 1
+    alpha_final = alphas.to(dtype=xt.dtype)[t_final]
+    x0_pred = (xt - torch.sqrt(1.0 - alpha_final) * noise_final) / torch.sqrt(alpha_final)
+    x0_pred = torch.clamp(x0_pred, -4, 4) * m
+    return vae.decode(x0_pred), total_calls
 
 
 def residuals(u, v, p, re, domain, grid=256):
@@ -76,8 +130,8 @@ def residuals(u, v, p, re, domain, grid=256):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default="Backward_Facing_Step")
-    ap.add_argument("--solver", choices=["ddim", "ddpm"], default="ddim")
-    ap.add_argument("--steps", type=int, default=20, help="DDIM steps (ignored for ddpm)")
+    ap.add_argument("--solver", choices=["ddim", "ddpm", "heun"], default="ddim")
+    ap.add_argument("--steps", type=int, default=20, help="sampling steps (ignored for ddpm)")
     ap.add_argument("--re", type=float, required=True)
     ap.add_argument("--geom_idx", type=int, default=0, help="which dataset sample supplies the geometry")
     ap.add_argument("--seed", type=int, default=0)
@@ -91,7 +145,9 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     names = list(config["Datasets"].keys())                        # same order as training
     ds_id = torch.tensor([names.index(a.dataset)], device=device)
-    s = config["Stats"][a.dataset]
+    dataset_cfg = config["Datasets"][a.dataset]
+    meta = dataset_cfg.get("meta", a.dataset)
+    s = config["Stats"][meta]
 
     adapter = None
     if a.lora_adapter:
@@ -147,37 +203,80 @@ def main():
     dit.eval()
 
     # Geometry mask and boundary classes come from a real sample; its Re is ignored.
-    folder = config["Datasets"][a.dataset]["folder"]
+    folder = dataset_cfg["folder"]
     ds = dataset_csv(
         folder=f"{ROOT}/Data/Problems/{folder}",
-        meta=a.dataset,
+        meta=meta,
         include_boundary_type=True,
     )
     np.random.seed(a.seed)                                         # fixes the random shift
-    _, _, mask, wall, _, boundary_type = ds[a.geom_idx]
+    target_norm, target_re_norm, mask, wall, _, boundary_type = ds[a.geom_idx]
     mask_px = torch.as_tensor(mask).float().unsqueeze(0).to(device)          # (1,H,W)
     class_ids = torch.as_tensor(boundary_type).long().to(device)
     cond = torch.nn.functional.one_hot(class_ids, num_classes=5)[..., 1:]
     cond = cond.permute(2, 0, 1).unsqueeze(0).float()                        # (1,4,H,W)
 
     log_re = float(np.log10(a.re) - 2.5)                           # same transform as training
-    img = sample(dit, vae, scheduler, a.solver, a.steps, log_re, ds_id,
-                 cond, mask_px, device, a.seed)[0].cpu().numpy()
+    if device == "cuda":
+        torch.cuda.synchronize()
+    inference_start = time.perf_counter()
+    if a.solver == "heun":
+        sampled, model_calls = sample_heun(
+            d["grid_size"], dit, vae, device, scheduler, log_re,
+            num_steps=a.steps, seed=a.seed, cond=cond, mask_px=mask_px, ds_id=ds_id,
+        )
+    else:
+        sampled, model_calls = sample(
+            dit, vae, scheduler, a.solver, a.steps, log_re, ds_id,
+            cond, mask_px, device, a.seed,
+        )
+    if device == "cuda":
+        torch.cuda.synchronize()
+    inference_seconds = time.perf_counter() - inference_start
+    print(f"Inference time (sampling + VAE decode): {inference_seconds:.3f} s")
+    print(f"Total DiT model calls: {model_calls}")
+    img = sampled[0].cpu().numpy()
 
     u = from_unit_range(img[0], s["U_CLIP_MIN"], s["U_CLIP_MAX"])
     v = from_unit_range(img[1], s["V_CLIP_MIN"], s["V_CLIP_MAX"])
     p = from_unit_range(img[2], s["P_CLIP_MIN"], s["P_CLIP_MAX"])
     domain = mask_px[0].cpu().numpy().astype(bool)
 
+    # Keep the legacy pressure representation directly in Pa.
+    pressure_label = "p (legacy Pa)"
+
     div, mom, div_med, mom_med = residuals(u, v, p, a.re, domain)
+    speed = np.hypot(u, v)
     hide = lambda x: np.where(domain, x, np.nan)
 
-    panels = [(u, "u (m/s)", "jet"), (v, "v (m/s)", "jet"), (p, "p (Pa)", "jet"),
-              (div, f"divergence\nmedian |div| = {div_med:.4f}", "seismic"),
-              (mom, f"momentum residual\nmedian = {mom_med:.4f}", "seismic")]
+    target_norm = np.asarray(target_norm)
+    target_u = from_unit_range(target_norm[0], s["U_CLIP_MIN"], s["U_CLIP_MAX"])
+    target_v = from_unit_range(target_norm[1], s["V_CLIP_MIN"], s["V_CLIP_MAX"])
+    target_p = from_unit_range(target_norm[2], s["P_CLIP_MIN"], s["P_CLIP_MAX"])
+    target_speed = np.hypot(target_u, target_v)
+    n_valid = max(int(domain.sum()), 1)
+    rmse = lambda pred, ref: float(np.sqrt(np.square(pred[domain] - ref[domain]).sum() / n_valid))
+    rmse_u, rmse_v = rmse(u, target_u), rmse(v, target_v)
+    rmse_speed, rmse_p = rmse(speed, target_speed), rmse(p, target_p)
+    reference_re = float(target_re_norm * s["Re_Std"] + s["Re_Mean"])
+    print(
+        f"RMSE vs selected dataset sample (reference Re={reference_re:g}; "
+        f"requested Re={a.re:g}; fluid cells={n_valid}): "
+        f"u={rmse_u:.6g} m/s, v={rmse_v:.6g} m/s, "
+        f"|V|={rmse_speed:.6g} m/s, p={rmse_p:.6g} Pa"
+    )
+    print(
+        f"Residual medians (interior): |div u|={div_med:.6g} s^-1; "
+        f"|momentum residual|={mom_med:.6g} m/s^2"
+    )
+
+    panels = [(u, "u (m/s)", "jet"), (v, "v (m/s)", "jet"),
+              (speed, "Velocity magnitude (m/s)", "turbo"), (p, pressure_label, "jet"),
+              (div, f"divergence (s$^{{-1}}$)\nmedian |div| = {div_med:.4f} s$^{{-1}}$", "seismic"),
+              (mom, f"momentum residual (m/s$^2$)\nmedian = {mom_med:.4f} m/s$^2$", "seismic")]
 
     x = np.linspace(0, 1, 256)
-    fig, axes = plt.subplots(1, 5, figsize=(26, 5))
+    fig, axes = plt.subplots(1, 6, figsize=(31, 5))
     for ax, (arr, title, cmap) in zip(axes, panels):
         c = ax.contourf(x, x, hide(arr), levels=100, cmap=cmap)
         fig.colorbar(c, ax=ax, shrink=0.85)

@@ -1,0 +1,38 @@
+#!/bin/bash
+#PBS -N cfd-dataset
+#PBS -J 1-10
+#PBS -q workq
+#PBS -l walltime=04:00:00
+#PBS -l select=1:ncpus=1:mpiprocs=1
+#PBS -j oe
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR:?Submit this job from the CFD_DiT project root}"
+
+topics=(sudden_contraction curved_channel wall_bump cross_slot impinging_jet
+        counter_moving_couette taylor_couette flat_plate naca0012 inlet_obstacle_field)
+array_index=${PBS_ARRAY_INDEX:-${PBS_ARRAYID:-}}
+if [[ ! "$array_index" =~ ^[0-9]+$ ]] || (( array_index < 1 || array_index > ${#topics[@]} )); then
+  echo "Invalid or missing PBS array index: ${array_index:-unset}" >&2
+  exit 2
+fi
+topic=${topics[$((array_index - 1))]}
+
+mkdir -p logs
+exec > "logs/dataset_creation_${topic}_${PBS_JOBID:-local}.log" 2>&1
+
+source /storage/users/mahesh/Mafaz/myenv/bin/activate
+export MPLBACKEND=Agg
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+echo "Dataset creation started: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo "Topic: $topic; host: $(hostname); array index: $array_index"
+python3 Data/dataset_creation.py \
+  --folder "Data/Problems/${topic}" \
+  --meta "$topic" \
+  --json_file "Data/Problems/${topic}.json" \
+  --alpha 4.0 \
+  --skip_existing
+echo "Dataset creation finished: $(date '+%Y-%m-%d %H:%M:%S %Z')"
