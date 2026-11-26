@@ -77,6 +77,72 @@ def get_boundary_coordinates(mask, u_grid, v_grid, U, V, tol=1e-1):
 
     return wall_mask, uv_mask
 
+
+def randomize_orientation(uvp_grid, mask, wall_xy, uv_xy, boundary_type,
+                          x_grid, y_grid, cfg, mode):
+    """Apply one random orientation choice while preserving vector directions.
+
+    Lid-driven cases choose +90, -90, or unchanged. Other cases choose
+    +90, -90, a horizontal flip, or unchanged. Each option has equal
+    probability, and transforms are never combined.
+    """
+    if mode == "lid_driven":
+        transform = np.random.choice(("rotate_ccw", "rotate_cw", "none"))
+    elif mode == "rotate_flip":
+        transform = np.random.choice(("rotate_ccw", "rotate_cw", "horizontal_mirror", "none"))
+    else:
+        raise ValueError(f"Unknown orientation augmentation mode: {mode}")
+
+    if transform == "none":
+        return uvp_grid, mask, wall_xy, uv_xy, boundary_type, x_grid, y_grid
+
+    inside = mask > 0.5
+    u = np.where(inside, from_unit_range(uvp_grid[0], cfg["U_CLIP_MIN"], cfg["U_CLIP_MAX"]), 0.0)
+    v = np.where(inside, from_unit_range(uvp_grid[1], cfg["V_CLIP_MIN"], cfg["V_CLIP_MAX"]), 0.0)
+    p = uvp_grid[2]
+
+    if transform in {"rotate_ccw", "rotate_cw"}:
+        # Rows increase with y: k=3 is physical CCW; k=1 is physical CW.
+        old_u, old_v = u, v
+        if transform == "rotate_cw":
+            rotation_k = 1
+            u, v = np.rot90(old_v, 1), -np.rot90(old_u, 1)
+            x_grid, y_grid = np.rot90(y_grid, 1), 1.0 - np.rot90(x_grid, 1)
+        else:
+            rotation_k = 3
+            u, v = -np.rot90(old_v, 3), np.rot90(old_u, 3)
+            x_grid, y_grid = 1.0 - np.rot90(y_grid, 3), np.rot90(x_grid, 3)
+        p = np.rot90(p, rotation_k)
+        mask = np.rot90(mask, rotation_k)
+        wall_xy = np.rot90(wall_xy, rotation_k)
+        uv_xy = np.rot90(uv_xy, rotation_k)
+        boundary_type = np.rot90(boundary_type, rotation_k)
+    elif transform == "vertical_flip":
+        u, v = np.flip(u, axis=0), -np.flip(v, axis=0)
+        p = np.flip(p, axis=0)
+        mask = np.flip(mask, axis=0)
+        wall_xy = np.flip(wall_xy, axis=0)
+        uv_xy = np.flip(uv_xy, axis=0)
+        boundary_type = np.flip(boundary_type, axis=0)
+        x_grid, y_grid = np.flip(x_grid, axis=0), 1.0 - np.flip(y_grid, axis=0)
+    elif transform == "horizontal_mirror":
+        u, v = -np.flip(u, axis=1), np.flip(v, axis=1)
+        p = np.flip(p, axis=1)
+        mask = np.flip(mask, axis=1)
+        wall_xy = np.flip(wall_xy, axis=1)
+        uv_xy = np.flip(uv_xy, axis=1)
+        boundary_type = np.flip(boundary_type, axis=1)
+        x_grid, y_grid = 1.0 - np.flip(x_grid, axis=1), np.flip(y_grid, axis=1)
+
+    mask = np.ascontiguousarray(mask)
+    uvp_grid = np.stack([
+        np.where(mask > 0.5, to_unit_range(u, cfg["U_CLIP_MIN"], cfg["U_CLIP_MAX"]), 0.0),
+        np.where(mask > 0.5, to_unit_range(v, cfg["V_CLIP_MIN"], cfg["V_CLIP_MAX"]), 0.0),
+        np.where(mask > 0.5, p, 0.0),
+    ]).astype(np.float32)
+    return tuple(np.ascontiguousarray(a) for a in
+                 (uvp_grid, mask, wall_xy, uv_xy, boundary_type, x_grid, y_grid))
+
 class dataset_csv(Dataset):
 
     def __init__(
@@ -87,6 +153,8 @@ class dataset_csv(Dataset):
         eps = 0.001,
         include_boundary_type: bool = False,
         include_boundary_coordinates: bool = False,
+        orientation_augmentation: str | None = 'auto',
+        random_shift: bool = True,
     ):
         self.folder = Path(folder)
 
@@ -103,6 +171,15 @@ class dataset_csv(Dataset):
         self.eps = eps
         self.include_boundary_type = include_boundary_type
         self.include_boundary_coordinates = include_boundary_coordinates
+        self.random_shift = random_shift
+        if orientation_augmentation == "auto":
+            self.orientation_augmentation = (
+                "lid_driven"
+                if meta.casefold() in {"lid_driven", "lid_driven_flow"}
+                else "rotate_flip"
+            )
+        else:
+            self.orientation_augmentation = orientation_augmentation
 
         with open(f"{ROOT}/Data/Problems/{meta}.json", "r") as file:
             self.re_json = json.load(file)
@@ -177,7 +254,7 @@ class dataset_csv(Dataset):
         # --------------------------------------------------
         ys, xs = np.where(mask > 0.5)
 
-        if len(ys) > 0:
+        if self.random_shift and len(ys) > 0:
             x_lo, x_hi = -xs.min(), n - 1 - xs.max()      # allowed dx range: left .. right
             y_lo, y_hi = -ys.min(), n - 1 - ys.max()      # allowed dy range: down .. up
 
@@ -203,6 +280,12 @@ class dataset_csv(Dataset):
                 boundary_type = np.roll(boundary_type, shift=(dy, dx), axis=(0, 1))
                 x_grid = np.roll(x_grid, shift=(dy, dx), axis=(0, 1))
                 y_grid = np.roll(y_grid, shift=(dy, dx), axis=(0, 1))
+
+        if self.orientation_augmentation:
+            uvp_grid, mask, wall_xy, uv_xy, boundary_type, x_grid, y_grid = randomize_orientation(
+                uvp_grid, mask, wall_xy, uv_xy, boundary_type, x_grid, y_grid,
+                cfg, self.orientation_augmentation,
+            )
         # import pdb; pdb.set_trace();
         number = self.re_json[selected.stem]
 
@@ -263,12 +346,10 @@ if __name__ == "__main__":
     topic = "Inlet_Outlet"
 
     re_map = json.load(open(f"{ROOT}/Data/Problems/{topic}.json"))
-    print(re_map)
     folder = Path(f"{ROOT}/Data/Problems/{topic}_domain")          # raw CSVs, not the _domain ones
-    print(folder)
     
 
-    dataset = dataset_csv(folder=f"Data/Problems/{topic}_domain", meta=topic, include_boundary_type=True)
+    dataset = dataset_csv(folder=f"Data/Problems/{topic}_domain", meta=topic, include_boundary_type=True, orientation_augmentation=None)
 
     cfg = config["Stats"][dataset.meta]
 

@@ -82,6 +82,8 @@ def main() -> None:
     parser.add_argument("--alpha", type=float, default=lora_cfg["alpha"])
     parser.add_argument("--dropout", type=float, default=lora_cfg["dropout"])
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--resume", default=None, help="LoRA adapter checkpoint to continue from")
+
     args = parser.parse_args()
 
     if args.rank < 1 or args.epochs < 1 or args.learning_rate <= 0:
@@ -125,6 +127,26 @@ def main() -> None:
         lora_rank=args.rank, lora_alpha=args.alpha, lora_dropout=args.dropout,
     ).to(device)
     load_foundation(dit, foundation_path, names)
+
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu")
+        if ckpt.get("format") != "cfd_dit_lora_v1":
+            raise ValueError("Not a LoRA adapter checkpoint")
+        if ckpt["rank"] != args.rank or ckpt["alpha"] != args.alpha:
+            raise ValueError(f"Rank/alpha mismatch: ckpt={ckpt['rank']}/{ckpt['alpha']}, args={args.rank}/{args.alpha}")
+
+        if "lora" in ckpt:
+            adapter, source = ckpt["lora"], "lora (live)"
+        elif "lora_ema" in ckpt:
+            adapter, source = ckpt["lora_ema"], "lora_ema (no live weights in this file)"
+        else:
+            raise KeyError(f"No adapter weights in {args.resume}; keys={list(ckpt.keys())}")
+
+        res = dit.load_state_dict(adapter, strict=False)
+        expected = sum("_lora_" in n for n, _ in dit.named_parameters())
+        assert not res.unexpected_keys, res.unexpected_keys
+        assert len(adapter) == expected, (len(adapter), expected)
+        print(f"Resumed adapter from {args.resume} using {source} (epoch {ckpt['epoch']})", flush=True)
 
     # Keep the foundation, dataset embeddings, VAE, and boundary encoder fixed.
     # Only the QKV/projection LoRA A/B factors are trained.

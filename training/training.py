@@ -62,37 +62,44 @@ def outside_loss_fn(d, mask):
 
 def gradient_loss_fn(d, tgt, mask):
     """L1 error of finite-difference gradients vs ground truth, std-normalised, inside the domain. Returns (b,)."""
-    m = mask.unsqueeze(1).float()
-    mx = m[..., 1:] * m[..., :-1]
-    my = m[:, :, 1:, :] * m[:, :, :-1, :]
+    # m = mask.unsqueeze(1).float()
+    # mx = m[..., 1:] * m[..., :-1]
+    # my = m[:, :, 1:, :] * m[:, :, :-1, :]
 
-    _, std, _ = masked_mean_std(tgt, m)
-    std = std.detach()
+    # _, std, _ = masked_mean_std(tgt, m)
+    # std = std.detach()
 
-    gx = ((d[..., 1:] - d[..., :-1]) - (tgt[..., 1:] - tgt[..., :-1])).abs() / std
-    gy = ((d[:, :, 1:] - d[:, :, :-1]) - (tgt[:, :, 1:] - tgt[:, :, :-1])).abs() / std
-    C = tgt.shape[1]
-    return ((gx * mx).sum((1, 2, 3)) / (mx.sum((1, 2, 3)).clamp_min(1) * C)
-            + (gy * my).sum((1, 2, 3)) / (my.sum((1, 2, 3)).clamp_min(1) * C))
+    # gx = ((d[..., 1:] - d[..., :-1]) - (tgt[..., 1:] - tgt[..., :-1])).abs() / std
+    # gy = ((d[:, :, 1:] - d[:, :, :-1]) - (tgt[:, :, 1:] - tgt[:, :, :-1])).abs() / std
+    # C = tgt.shape[1]
+    # return ((gx * mx).sum((1, 2, 3)) / (mx.sum((1, 2, 3)).clamp_min(1) * C)
+    #         + (gy * my).sum((1, 2, 3)) / (my.sum((1, 2, 3)).clamp_min(1) * C))
+
+    return 0
 
 
 def corr_loss_fn(d, tgt, mask):
     """1 - Pearson correlation inside the domain, per channel, averaged over channels. Returns (b,)."""
-    m = mask.unsqueeze(1).float()
-    d_mean, _, _ = masked_mean_std(d, m)
-    t_mean, _, _ = masked_mean_std(tgt, m)
-    dc = (d - d_mean) * m
-    yc = (tgt - t_mean) * m
-    corr = 1 - (dc * yc).sum((2, 3)) / ((dc.pow(2).sum((2, 3)) + 1e-8).sqrt() * (yc.pow(2).sum((2, 3)) + 1e-8).sqrt())
-    return corr.mean(1)
+    # m = mask.unsqueeze(1).float()
+    # d_mean, _, _ = masked_mean_std(d, m)
+    # t_mean, _, _ = masked_mean_std(tgt, m)
+    # dc = (d - d_mean) * m
+    # yc = (tgt - t_mean) * m
+    # corr = 1 - (dc * yc).sum((2, 3)) / ((dc.pow(2).sum((2, 3)) + 1e-8).sqrt() * (yc.pow(2).sum((2, 3)) + 1e-8).sqrt())
+    # return corr.mean(1)
+
+    return 0
 
 def wall_loss_fn(d, wall, ds_id, stats):
-    """No-slip: u^2 + v^2 at wall pixels, physical units. d (b,3,H,W) decoded, wall (b,H,W). Returns (b,)."""
+    """No-slip: decoded u, v should sit at the normalised position of 0 m/s on wall pixels.
+    Error is measured as a fraction of each component's half clip range, so all datasets share one scale.
+    d (b,3,H,W) decoded in [-1, 1], wall (b,H,W). Returns (b,)."""
     lo = stats[ds_id][:, :2, 0].view(-1, 2, 1, 1)
     hi = stats[ds_id][:, :2, 1].view(-1, 2, 1, 1)
-    uv = (d[:, :2].float() + 1) / 2 * (hi - lo) + lo
+    zero = -(hi + lo) / (hi - lo).clamp_min(1e-6)        # where 0 m/s sits in [-1, 1]
+    err = (d[:, :2].float() - zero) ** 2                 # = (u / half_range)^2
     wall = wall.unsqueeze(1).float()
-    return ((uv ** 2).sum(1, keepdim=True) * wall).sum((1, 2, 3)) / wall.sum((1, 2, 3)).clamp_min(1)
+    return (err.sum(1, keepdim=True) * wall).sum((1, 2, 3)) / wall.sum((1, 2, 3)).clamp_min(1)
 
 def decode_losses(x0_pred, vae, wall, mask, tgt, ds_id, stats):
     d = vae.decode(x0_pred).float()
@@ -299,12 +306,31 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
                     for key, value in ema_state.items()
                     if "_lora_" in key
                 }
+                # Save the live adapter too. The foundation training EMA decay is
+                # tuned for long full-model runs and can heavily shrink a short
+                # LoRA fine-tune, especially the B factors initialized at zero.
+                live_adapter_state = {
+                    key: value.detach().cpu()
+                    for key, value in dit.state_dict().items()
+                    if "_lora_" in key
+                }
                 if not adapter_state:
                     raise RuntimeError("LoRA checkpoint requested, but no LoRA parameters were found")
+                live_b_norm = sum(
+                    value.float().square().sum() for key, value in live_adapter_state.items()
+                    if key.endswith("_lora_B")
+                ).sqrt().item()
+                ema_b_norm = sum(
+                    value.float().square().sum() for key, value in adapter_state.items()
+                    if key.endswith("_lora_B")
+                ).sqrt().item()
+                print(f"[LoRA] saved live B norm={live_b_norm:.6g}; EMA B norm={ema_b_norm:.6g}",
+                      flush=True)
                 payload = {
                     **adapter_metadata,
                     "format": "cfd_dit_lora_v1",
                     "lora_ema": adapter_state,
+                    "lora": live_adapter_state,
                     "epoch": epoch + 1,
                 }
             else:

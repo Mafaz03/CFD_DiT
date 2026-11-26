@@ -192,7 +192,9 @@ def main():
                                                                             # filled later in `dit.load_state_dict(adapter_state, strict=False)`
         if unexpected or any("_lora_" not in name for name in missing):
             raise RuntimeError(f"Foundation checkpoint mismatch: missing={missing}, unexpected={unexpected}")
-        adapter_state = adapter["lora_ema"]
+        # New checkpoints include the unaveraged trained factors. Prefer them
+        # because the full-model EMA decay can suppress short LoRA runs.
+        adapter_state = adapter.get("lora", adapter.get("lora_ema", {}))
         loaded = dit.load_state_dict(adapter_state, strict=False)
         if loaded.unexpected_keys:
             raise RuntimeError(f"Unexpected keys in LoRA adapter: {loaded.unexpected_keys}")
@@ -208,8 +210,9 @@ def main():
         folder=f"{ROOT}/Data/Problems/{folder}",
         meta=meta,
         include_boundary_type=True,
+        orientation_augmentation=None,
+        random_shift=False,
     )
-    np.random.seed(a.seed)                                         # fixes the random shift
     target_norm, target_re_norm, mask, wall, _, boundary_type = ds[a.geom_idx]
     mask_px = torch.as_tensor(mask).float().unsqueeze(0).to(device)          # (1,H,W)
     class_ids = torch.as_tensor(boundary_type).long().to(device)
@@ -256,15 +259,21 @@ def main():
     target_speed = np.hypot(target_u, target_v)
     n_valid = max(int(domain.sum()), 1)
     rmse = lambda pred, ref: float(np.sqrt(np.square(pred[domain] - ref[domain]).sum() / n_valid))
-    rmse_u, rmse_v = rmse(u, target_u), rmse(v, target_v)
-    rmse_speed, rmse_p = rmse(speed, target_speed), rmse(p, target_p)
     reference_re = float(target_re_norm * s["Re_Std"] + s["Re_Mean"])
-    print(
-        f"RMSE vs selected dataset sample (reference Re={reference_re:g}; "
-        f"requested Re={a.re:g}; fluid cells={n_valid}): "
-        f"u={rmse_u:.6g} m/s, v={rmse_v:.6g} m/s, "
-        f"|V|={rmse_speed:.6g} m/s, p={rmse_p:.6g} Pa"
-    )
+    re_matches = np.isclose(reference_re, a.re, rtol=1e-6, atol=1e-6)
+    if re_matches:
+        rmse_u, rmse_v = rmse(u, target_u), rmse(v, target_v)
+        rmse_speed, rmse_p = rmse(speed, target_speed), rmse(p, target_p)
+        print(
+            f"RMSE vs matching dataset sample (Re={reference_re:g}; fluid cells={n_valid}): "
+            f"u={rmse_u:.6g} m/s, v={rmse_v:.6g} m/s, "
+            f"|V|={rmse_speed:.6g} m/s, p={rmse_p:.6g} Pa"
+        )
+    else:
+        print(
+            f"No matching ground truth: selected sample Re={reference_re:g}, "
+            f"requested Re={a.re:g}. Actual and absolute-difference rows omitted."
+        )
     print(
         f"Residual medians (interior): |div u|={div_med:.6g} s^-1; "
         f"|momentum residual|={mom_med:.6g} m/s^2"
@@ -275,13 +284,48 @@ def main():
               (div, f"divergence (s$^{{-1}}$)\nmedian |div| = {div_med:.4f} s$^{{-1}}$", "seismic"),
               (mom, f"momentum residual (m/s$^2$)\nmedian = {mom_med:.4f} m/s$^2$", "seismic")]
 
+    panels_by_row = [panels]
+    row_labels = ["Prediction"]
+    if re_matches:
+        target_div, target_mom, target_div_med, target_mom_med = residuals(
+            target_u, target_v, target_p, a.re, domain
+        )
+        print(
+            "Residual median comparison (prediction − actual baseline): "
+            f"div={div_med:.6g} − {target_div_med:.6g} = "
+            f"{div_med - target_div_med:+.6g} s^-1; "
+            f"momentum={mom_med:.6g} − {target_mom_med:.6g} = "
+            f"{mom_med - target_mom_med:+.6g} m/s^2"
+        )
+        actual_panels = [
+            (target_u, "u (m/s)", "jet"),
+            (target_v, "v (m/s)", "jet"),
+            (target_speed, "Velocity magnitude (m/s)", "turbo"),
+            (target_p, pressure_label, "jet"),
+            (target_div, f"divergence (s$^{{-1}}$)\nmedian |div| = {target_div_med:.4f} s$^{{-1}}$", "seismic"),
+            (target_mom, f"momentum residual (m/s$^2$)\nmedian = {target_mom_med:.4f} m/s$^2$", "seismic"),
+        ]
+        difference_panels = [
+            (np.abs(u - target_u), "|u prediction - actual| (m/s)", "magma"),
+            (np.abs(v - target_v), "|v prediction - actual| (m/s)", "magma"),
+            (np.abs(speed - target_speed), "||V| prediction - actual| (m/s)", "magma"),
+            (np.abs(p - target_p), "|p prediction - actual| (Pa)", "magma"),
+            (np.abs(div - target_div), "|divergence difference| (s$^{-1}$)", "magma"),
+            (np.abs(mom - target_mom), "|momentum residual difference| (m/s$^2$)", "magma"),
+        ]
+        panels_by_row.extend([actual_panels, difference_panels])
+        row_labels.extend(["Actual", "Absolute difference"])
+
     x = np.linspace(0, 1, 256)
-    fig, axes = plt.subplots(1, 6, figsize=(31, 5))
-    for ax, (arr, title, cmap) in zip(axes, panels):
-        c = ax.contourf(x, x, hide(arr), levels=100, cmap=cmap)
-        fig.colorbar(c, ax=ax, shrink=0.85)
-        ax.set_title(title)
-        ax.set_aspect("equal")
+    fig, axes = plt.subplots(len(panels_by_row), 6, figsize=(31, 5 * len(panels_by_row)), squeeze=False)
+    for row_index, row_panels in enumerate(panels_by_row):
+        for column_index, (arr, title, cmap) in enumerate(row_panels):
+            ax = axes[row_index, column_index]
+            c = ax.contourf(x, x, hide(arr), levels=100, cmap=cmap)
+            fig.colorbar(c, ax=ax, shrink=0.85)
+            ax.set_title(title)
+            ax.set_aspect("equal")
+        axes[row_index, 0].set_ylabel(row_labels[row_index])
     steps_txt = "1000 (full)" if a.solver == "ddpm" else a.steps
     fig.suptitle(f"{a.dataset} | Re={a.re:g} | {a.solver} | steps={steps_txt} | seed={a.seed}")
     plt.tight_layout()

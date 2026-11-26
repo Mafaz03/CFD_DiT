@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,8 +124,10 @@ def _dataset_cases(dataset: str) -> list[dict]:
             for path in paths]
 
 
-def _load_dataset_case(dataset: str, case_file: str, seed: int = 0) -> tuple[np.ndarray, np.ndarray, float | None]:
-    """Load a dataset mask and boundary map with infer.py's dataset preprocessing."""
+def _load_dataset_case(dataset: str, case_file: str, seed: int = 0,
+                       include_fields: bool = False,
+                       randomize_orientation: bool = False) -> tuple:
+    """Load a dataset case, optionally including its u/v/p reference fields."""
     cases = _dataset_cases(dataset)
     case = next((item for item in cases if item["file"] == Path(case_file).name), None)
     if case is None or case_file != Path(case_file).name:
@@ -153,6 +156,7 @@ def _load_dataset_case(dataset: str, case_file: str, seed: int = 0) -> tuple[np.
         labels[edge & inlet] = 2
     # Match dataset_csv's one-axis random translation, seeded by infer.py.
     random_state = np.random.get_state()
+    orientation = "unchanged"
     try:
         np.random.seed(int(seed))
         ys, xs = np.where(mask)
@@ -173,11 +177,43 @@ def _load_dataset_case(dataset: str, case_file: str, seed: int = 0) -> tuple[np.
             if dx or dy:
                 mask = np.roll(mask, shift=(dy, dx), axis=(0, 1))
                 labels = np.roll(labels, shift=(dy, dx), axis=(0, 1))
+                u = np.roll(u, shift=(dy, dx), axis=(0, 1))
+                v = np.roll(v, shift=(dy, dx), axis=(0, 1))
+                p = np.roll(p, shift=(dy, dx), axis=(0, 1))
+        if randomize_orientation:
+            orientation = str(np.random.choice((
+                "rotate_ccw", "rotate_cw", "horizontal_flip"
+            )))
+            old_u, old_v = u, v
+            if orientation == "rotate_ccw":
+                u, v = -np.rot90(old_v, 3), np.rot90(old_u, 3)
+                k = 3
+            elif orientation == "rotate_cw":
+                u, v = np.rot90(old_v, 1), -np.rot90(old_u, 1)
+                k = 1
+            elif orientation == "horizontal_flip":
+                u, v = -np.flip(old_u, axis=1), np.flip(old_v, axis=1)
+                k = None
+            else:
+                k = None
+            if k is not None:
+                mask = np.rot90(mask, k)
+                labels = np.rot90(labels, k)
+                p = np.rot90(p, k)
+            elif orientation == "horizontal_flip":
+                mask = np.flip(mask, axis=1)
+                labels = np.flip(labels, axis=1)
+                p = np.flip(p, axis=1)
+            mask = np.ascontiguousarray(mask)
+            labels = np.ascontiguousarray(labels)
+            u, v, p = (np.ascontiguousarray(a) for a in (u, v, p))
     finally:
         np.random.set_state(random_state)
     if mask.shape != (GRID, GRID) or labels.shape != (GRID, GRID):
         raise ValueError(f"Dataset case must resolve to a {GRID}×{GRID} mask and boundary map")
-    return mask, labels, case["reynolds"]
+    if include_fields:
+        return mask, labels, case["reynolds"], u, v, p, orientation
+    return mask, labels, case["reynolds"], orientation
 
 
 def _model_state(checkpoint: dict) -> dict:
@@ -267,7 +303,7 @@ def _load_model(base_rel: str, adapter_rels: list[str], adapter_mix: float, pres
             if unexpected or any("_lora_" not in name for name in missing):
                 raise ValueError(f"Foundation checkpoint mismatch: missing={missing}, unexpected={unexpected}")
             expected_lora = {name for name in dit.state_dict() if "_lora_" in name}
-            states = [adapter.get("lora_ema", {}) for adapter in adapters]
+            states = [adapter.get("lora", adapter.get("lora_ema", {})) for adapter in adapters]
             for adapter_rel, adapter_state in zip(adapter_rels, states):
                 if set(adapter_state) != expected_lora:
                     absent = sorted(expected_lora - set(adapter_state))
@@ -460,6 +496,51 @@ def _plot_field(field: np.ndarray, title: str, cmap: str,
     return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
+def _plot_field_comparison(predicted: np.ndarray, actual: np.ndarray, title: str,
+                           cmap: str, symmetric: bool = False,
+                           predicted_velocity: tuple[np.ndarray, np.ndarray] | None = None,
+                           actual_velocity: tuple[np.ndarray, np.ndarray] | None = None) -> str:
+    """Render prediction and reference with a shared color scale, side by side."""
+    combined = np.concatenate((predicted[np.isfinite(predicted)], actual[np.isfinite(actual)]))
+    if not combined.size:
+        levels = np.linspace(-1.0, 1.0, 64)
+    elif symmetric:
+        limit = max(float(np.max(np.abs(combined))), 1e-8)
+        levels = np.linspace(-limit, limit, 64)
+    else:
+        low, high = float(combined.min()), float(combined.max())
+        if np.isclose(low, high):
+            delta = max(abs(low) * 1e-6, 1e-8)
+            low, high = low - delta, high + delta
+        levels = np.linspace(low, high, 64)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=120, sharex=True, sharey=True)
+    axis = np.linspace(0, 1, GRID)
+    for ax, field, label, velocity in zip(
+        axes, (predicted, actual), ("Prediction", "Actual"),
+        (predicted_velocity, actual_velocity),
+    ):
+        image = ax.contourf(axis, axis, field, levels=levels, cmap=cmap, extend="both")
+        if velocity is not None:
+            u, v = velocity
+            ax.streamplot(
+                axis, axis, np.ma.masked_invalid(u), np.ma.masked_invalid(v),
+                density=1.0, color="#162b3a", linewidth=0.65,
+                arrowsize=0, arrowstyle="-", minlength=0.08, zorder=4,
+            )
+        fig.colorbar(image, ax=ax, shrink=0.88)
+        ax.set_aspect("equal")
+        ax.set_xlabel("x / domain length")
+        ax.set_title(label)
+    axes[0].set_ylabel("y / domain height")
+    fig.suptitle(title)
+    fig.tight_layout()
+    stream = io.BytesIO()
+    fig.savefig(stream, format="png", bbox_inches="tight")
+    plt.close(fig)
+    return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
+
+
 def _plot_boundary_conditions(mask: np.ndarray, labels: np.ndarray) -> str:
     """Plot classified fluid-boundary pixels with a legend for each BC class."""
     colors = {1: "#4696de", 2: "#55d6be", 3: "#ffba54", 4: "#f06470"}
@@ -522,6 +603,21 @@ def _derived_fields(u: np.ndarray, v: np.ndarray, p: np.ndarray, mask: np.ndarra
     )
 
 
+def _median_absolute(field: np.ndarray) -> float:
+    valid = np.isfinite(field)
+    return float(np.median(np.abs(field[valid]))) if valid.any() else float("nan")
+
+
+def _residual_medians(divergence: np.ndarray, rx: np.ndarray, ry: np.ndarray,
+                      magnitude: np.ndarray) -> dict[str, float]:
+    return {
+        "divergence": _median_absolute(divergence),
+        "x_momentum_residual": _median_absolute(rx),
+        "y_momentum_residual": _median_absolute(ry),
+        "momentum_residual_magnitude": _median_absolute(magnitude),
+    }
+
+
 def _simulate(payload: dict) -> dict:
     geometry_ops = payload.get("geometry_ops", [])
     strokes = payload.get("strokes", [])
@@ -536,6 +632,7 @@ def _simulate(payload: dict) -> dict:
     solver = payload.get("solver", "ddim")
     brush_pixels = int(payload.get("brush_pixels", 5))
     dataset_case = payload.get("dataset_case") or None
+    randomize_orientation = bool(payload.get("randomize_orientation", False))
     show_streamlines = bool(payload.get("show_streamlines", False))
     if physics_dataset not in CONFIG["Datasets"]:
         raise ValueError("Select a configured physics dataset")
@@ -549,8 +646,16 @@ def _simulate(payload: dict) -> dict:
         raise ValueError("DDIM steps must be between 2 and 1000")
     if solver not in ("ddim", "ddpm"):
         raise ValueError("Solver must be DDIM or DDPM")
+    dataset_re = None
+    dataset_orientation = "unchanged"
+    reference_fields = None
     if dataset_case:
-        base_mask, base_labels, _ = _load_dataset_case(physics_dataset, dataset_case, seed)
+        (base_mask, base_labels, dataset_re, actual_u, actual_v, actual_p,
+         dataset_orientation) = _load_dataset_case(
+            physics_dataset, dataset_case, seed, include_fields=True,
+            randomize_orientation=randomize_orientation,
+        )
+        reference_fields = (base_mask, actual_u, actual_v, actual_p)
         mask = _rasterize_geometry(geometry_ops, initial_mask=base_mask)
         labels, coverage = _boundary_labels(mask, strokes, brush_pixels, initial_labels=base_labels)
     else:
@@ -558,13 +663,39 @@ def _simulate(payload: dict) -> dict:
             raise ValueError("Draw geometry or load a mesh and boundary map from a dataset case")
         mask = _rasterize_geometry(geometry_ops)
         labels, coverage = _boundary_labels(mask, strokes, brush_pixels)
+        if randomize_orientation:
+            dataset_orientation = str(np.random.default_rng(seed).choice((
+                "rotate_ccw", "rotate_cw", "horizontal_flip"
+            )))
+            if dataset_orientation == "rotate_ccw":
+                mask, labels = np.rot90(mask, 3), np.rot90(labels, 3)
+            elif dataset_orientation == "rotate_cw":
+                mask, labels = np.rot90(mask, 1), np.rot90(labels, 1)
+            else:
+                mask, labels = np.flip(mask, axis=1), np.flip(labels, axis=1)
+            mask = np.ascontiguousarray(mask)
+            labels = np.ascontiguousarray(labels)
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    inference_start = time.perf_counter()
     dit, vae, scheduler, model_label = _load_model(base_rel, adapter_rels, adapter_mix, preset_name)
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    model_load_seconds = time.perf_counter() - inference_start
+    sampling_start = time.perf_counter()
     u, v, p = _sample(dit, vae, scheduler, labels, mask, physics_dataset,
                       reynolds, steps, seed, solver)
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    sampling_seconds = time.perf_counter() - sampling_start
+    inference_seconds = time.perf_counter() - inference_start
     speed, divergence, x_momentum_residual, y_momentum_residual = _derived_fields(
         u, v, p, mask, reynolds
     )
     momentum_residual_magnitude = np.hypot(x_momentum_residual, y_momentum_residual).astype(np.float32)
+    prediction_medians = _residual_medians(
+        divergence, x_momentum_residual, y_momentum_residual, momentum_residual_magnitude
+    )
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     result_id = uuid.uuid4().hex
@@ -582,11 +713,77 @@ def _simulate(payload: dict) -> dict:
         "v": _plot_field(v, "Predicted v velocity", "turbo", (u, v) if show_streamlines else None),
         "speed": _plot_field(speed, "Velocity magnitude", "turbo", (u, v) if show_streamlines else None),
         "p": _plot_field(p, "Predicted pressure", "coolwarm", (u, v) if show_streamlines else None),
-        "divergence": _plot_field(divergence, "Velocity divergence", "coolwarm"),
-        "x_momentum_residual": _plot_field(x_momentum_residual, "X momentum residual", "coolwarm"),
-        "y_momentum_residual": _plot_field(y_momentum_residual, "Y momentum residual", "coolwarm"),
-        "momentum_residual_magnitude": _plot_field(momentum_residual_magnitude, "Total momentum residual magnitude", "magma"),
+        "divergence": _plot_field(divergence, f"Velocity divergence · median |div|={prediction_medians['divergence']:.4g}", "coolwarm"),
+        "x_momentum_residual": _plot_field(x_momentum_residual, f"X momentum residual · median |Rx|={prediction_medians['x_momentum_residual']:.4g}", "coolwarm"),
+        "y_momentum_residual": _plot_field(y_momentum_residual, f"Y momentum residual · median |Ry|={prediction_medians['y_momentum_residual']:.4g}", "coolwarm"),
+        "momentum_residual_magnitude": _plot_field(momentum_residual_magnitude, f"Total momentum residual · median={prediction_medians['momentum_residual_magnitude']:.4g}", "magma"),
     }
+    comparison_available = bool(
+        reference_fields is not None
+        and dataset_re is not None
+        and np.isclose(dataset_re, reynolds, rtol=1e-6, atol=1e-6)
+    )
+    actual_medians = None
+    difference_medians = None
+    if comparison_available:
+        actual_mask, actual_u, actual_v, actual_p = reference_fields
+        actual_speed, actual_divergence, actual_rx, actual_ry = _derived_fields(
+            actual_u, actual_v, actual_p, actual_mask, reynolds
+        )
+        actual_momentum_magnitude = np.hypot(actual_rx, actual_ry).astype(np.float32)
+        actual_medians = _residual_medians(
+            actual_divergence, actual_rx, actual_ry, actual_momentum_magnitude
+        )
+        common_mask = mask & actual_mask
+        actual_panels = {
+            "u": (actual_u, "Actual u velocity", "turbo"),
+            "v": (actual_v, "Actual v velocity", "turbo"),
+            "speed": (actual_speed, "Actual velocity magnitude", "turbo"),
+            "p": (actual_p, "Actual pressure", "coolwarm"),
+            "divergence": (actual_divergence, f"Actual divergence · median |div|={actual_medians['divergence']:.4g}", "coolwarm"),
+            "x_momentum_residual": (actual_rx, f"Actual X momentum · median |Rx|={actual_medians['x_momentum_residual']:.4g}", "coolwarm"),
+            "y_momentum_residual": (actual_ry, f"Actual Y momentum · median |Ry|={actual_medians['y_momentum_residual']:.4g}", "coolwarm"),
+            "momentum_residual_magnitude": (
+                actual_momentum_magnitude,
+                f"Actual total momentum · median={actual_medians['momentum_residual_magnitude']:.4g}",
+                "magma",
+            ),
+        }
+        predicted_fields = {
+            "u": u, "v": v, "speed": speed, "p": p,
+            "divergence": divergence,
+            "x_momentum_residual": x_momentum_residual,
+            "y_momentum_residual": y_momentum_residual,
+            "momentum_residual_magnitude": momentum_residual_magnitude,
+        }
+        plots["comparison"] = {
+            key: _plot_field_comparison(
+                predicted_fields[key], actual_panels[key][0],
+                actual_panels[key][1].removeprefix("Actual "), actual_panels[key][2],
+                symmetric=key in {"divergence", "x_momentum_residual", "y_momentum_residual"},
+                predicted_velocity=(u, v) if show_streamlines else None,
+                actual_velocity=(actual_u, actual_v) if show_streamlines else None,
+            )
+            for key in predicted_fields
+        }
+        difference_fields = {
+            key: np.where(common_mask & np.isfinite(field) & np.isfinite(actual_panels[key][0]),
+                          np.abs(field - actual_panels[key][0]), np.nan)
+            for key, field in predicted_fields.items()
+        }
+        difference_medians = {
+            key: _median_absolute(field) for key, field in difference_fields.items()
+        }
+        plots["absolute_difference"] = {
+            key: _plot_field(
+                difference_fields[key],
+                (f"Absolute difference · median={difference_medians[key]:.4g}"
+                 if key in difference_medians
+                 else f"Absolute difference: {actual_panels[key][1].removeprefix('Actual ')}"),
+                "magma",
+            )
+            for key in predicted_fields
+        }
     return {
         "plots": plots,
         "download": f"/download/{result_id}.npz",
@@ -596,6 +793,19 @@ def _simulate(payload: dict) -> dict:
         "reynolds": reynolds,
         "boundary_coverage": coverage,
         "dataset_case": dataset_case,
+        "dataset_case_reynolds": dataset_re,
+        "dataset_orientation": dataset_orientation,
+        "comparison_available": comparison_available,
+        "timing": {
+            "model_load_seconds": model_load_seconds,
+            "sampling_seconds": sampling_seconds,
+            "inference_seconds": inference_seconds,
+        },
+        "residual_medians": {
+            "prediction": prediction_medians,
+            "actual": actual_medians,
+            "absolute_difference": difference_medians,
+        },
         "streamlines": show_streamlines,
         "solver": solver.upper(),
         "steps": steps if solver == "ddim" else scheduler.num_timesteps,
@@ -645,12 +855,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if route == "/api/load-case":
                 with INFERENCE_LOCK:
-                    mask, labels, reynolds = _load_dataset_case(
+                    mask, labels, reynolds, orientation = _load_dataset_case(
                         payload.get("dataset", ""), payload.get("case", ""),
                         int(payload.get("seed", 0)),
+                        randomize_orientation=bool(payload.get("randomize_orientation", False)),
                     )
                 response = {"mask": mask.astype(np.uint8).ravel().tolist(),
-                            "boundary_type": labels.ravel().tolist(), "reynolds": reynolds}
+                            "boundary_type": labels.ravel().tolist(), "reynolds": reynolds,
+                            "orientation": orientation}
             else:
                 with INFERENCE_LOCK:
                     response = _simulate(payload)

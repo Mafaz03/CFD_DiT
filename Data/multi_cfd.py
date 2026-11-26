@@ -1,6 +1,6 @@
 import numpy as np
 import torch
-from torch.utils.data import Dataset, ConcatDataset, WeightedRandomSampler
+from torch.utils.data import Dataset, ConcatDataset, WeightedRandomSampler, Subset
 from Data.dataset_cfd import dataset_csv, config, ROOT
 from torch.utils.data import random_split
 
@@ -8,7 +8,7 @@ from torch.utils.data import random_split
 class OneCFD(Dataset):
     """One problem (e.g. Lid_Driven). Adds a dataset id and a global Re value."""
 
-    def __init__(self, name, ds_id):
+    def __init__(self, name, ds_id, orientation_augmentation=None):
         self.ds_id = ds_id
         self.meta = config["Datasets"][name].get("meta", name)
         self.stats = config["Stats"][self.meta]
@@ -19,6 +19,7 @@ class OneCFD(Dataset):
             folder=f"{ROOT}/Data/Problems/{folder}",
             meta=self.meta,
             include_boundary_type=True,
+            orientation_augmentation=orientation_augmentation,
         )
 
     def __len__(self):
@@ -61,13 +62,30 @@ def make_stats_tensor(names, device):
 
 def build_split(names, train_frac=0.7, seed=0, alpha=0.5, dataset_id_map=None):
     dataset_id_map = dataset_id_map or {name: i for i, name in enumerate(names)}
-    parts = [OneCFD(n, dataset_id_map[n]) for n in names]
     g = torch.Generator().manual_seed(seed)
     tr, te, w = [], [], []
-    for p in parts:
-        n_tr = int(train_frac * len(p))
-        a, b = random_split(p, [n_tr, len(p) - n_tr], generator=g)
-        tr.append(a); te.append(b)
-        w += [p.weight / len(a) ** alpha] * len(a)
+    for name in names:
+        ds_id = dataset_id_map[name]
+        base = OneCFD(name, ds_id)
+        n_train = int(train_frac * len(base))
+        train_indices, test_indices = random_split(
+            range(len(base)), [n_train, len(base) - n_train], generator=g
+        )
+        # Keep training samples in their original orientation. Pass an
+        # augmentation mode explicitly here only when orientation transforms
+        # (rotations/mirrors) are intentionally enabled.
+        
+        dataset_keys = {name.casefold(), base.meta.casefold()}
+        if dataset_keys & {"lid_driven_flow", "lid_driven"}:
+            augmentation = "lid_driven"  # +90°, −90°, or unchanged
+        else:
+            augmentation = "rotate_flip"  # +90°, −90°, mirror, or unchanged
+
+        augmentation = None
+
+        train_part = OneCFD(name, ds_id, orientation_augmentation=augmentation)
+        tr.append(Subset(train_part, train_indices.indices))
+        te.append(Subset(base, test_indices.indices))
+        w += [base.weight / max(n_train, 1) ** alpha] * n_train
     sampler = WeightedRandomSampler(w, num_samples=len(w), replacement=True)
     return ConcatDataset(tr), ConcatDataset(te), sampler

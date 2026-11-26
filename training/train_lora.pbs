@@ -21,6 +21,7 @@ LORA_ALPHA=${LORA_ALPHA:-16}
 LORA_DROPOUT=${LORA_DROPOUT:-0.05}
 WARMUP_STEPS=${WARMUP_STEPS:-200}
 SEED=${SEED:-0}
+RESUME=${RESUME:-0}
 
 echo "Job started on $(hostname) at $(date)"
 echo "dataset=$DATASET foundation=$FOUNDATION output=$OUTPUT epochs=$EPOCHS lr=$LR rank=$RANK alpha=$LORA_ALPHA seed=$SEED"
@@ -34,5 +35,7 @@ python3 -m training.train_lora \
     --alpha "$LORA_ALPHA" \
     --dropout "$LORA_DROPOUT" \
     --warmup-steps "$WARMUP_STEPS" \
-    --seed "$SEED"
+    --seed "$SEED" \
+    --resume "$RESUME"
+
 echo "Job finished at $(date)"
