@@ -60,35 +60,35 @@ def outside_loss_fn(d, mask):
     return (d.pow(2) * out).sum((1, 2, 3)) / (out.sum((1, 2, 3)) * d.shape[1]).clamp_min(1)
 
 
-def gradient_loss_fn(d, tgt, mask):
-    """L1 error of finite-difference gradients vs ground truth, std-normalised, inside the domain. Returns (b,)."""
-    # m = mask.unsqueeze(1).float()
-    # mx = m[..., 1:] * m[..., :-1]
-    # my = m[:, :, 1:, :] * m[:, :, :-1, :]
+# def gradient_loss_fn(d, tgt, mask):
+#     """L1 error of finite-difference gradients vs ground truth, std-normalised, inside the domain. Returns (b,)."""
+#     # m = mask.unsqueeze(1).float()
+#     # mx = m[..., 1:] * m[..., :-1]
+#     # my = m[:, :, 1:, :] * m[:, :, :-1, :]
 
-    # _, std, _ = masked_mean_std(tgt, m)
-    # std = std.detach()
+#     # _, std, _ = masked_mean_std(tgt, m)
+#     # std = std.detach()
 
-    # gx = ((d[..., 1:] - d[..., :-1]) - (tgt[..., 1:] - tgt[..., :-1])).abs() / std
-    # gy = ((d[:, :, 1:] - d[:, :, :-1]) - (tgt[:, :, 1:] - tgt[:, :, :-1])).abs() / std
-    # C = tgt.shape[1]
-    # return ((gx * mx).sum((1, 2, 3)) / (mx.sum((1, 2, 3)).clamp_min(1) * C)
-    #         + (gy * my).sum((1, 2, 3)) / (my.sum((1, 2, 3)).clamp_min(1) * C))
+#     # gx = ((d[..., 1:] - d[..., :-1]) - (tgt[..., 1:] - tgt[..., :-1])).abs() / std
+#     # gy = ((d[:, :, 1:] - d[:, :, :-1]) - (tgt[:, :, 1:] - tgt[:, :, :-1])).abs() / std
+#     # C = tgt.shape[1]
+#     # return ((gx * mx).sum((1, 2, 3)) / (mx.sum((1, 2, 3)).clamp_min(1) * C)
+#     #         + (gy * my).sum((1, 2, 3)) / (my.sum((1, 2, 3)).clamp_min(1) * C))
 
-    return 0
+#     return 0
 
 
-def corr_loss_fn(d, tgt, mask):
-    """1 - Pearson correlation inside the domain, per channel, averaged over channels. Returns (b,)."""
-    # m = mask.unsqueeze(1).float()
-    # d_mean, _, _ = masked_mean_std(d, m)
-    # t_mean, _, _ = masked_mean_std(tgt, m)
-    # dc = (d - d_mean) * m
-    # yc = (tgt - t_mean) * m
-    # corr = 1 - (dc * yc).sum((2, 3)) / ((dc.pow(2).sum((2, 3)) + 1e-8).sqrt() * (yc.pow(2).sum((2, 3)) + 1e-8).sqrt())
-    # return corr.mean(1)
+# def corr_loss_fn(d, tgt, mask):
+#     """1 - Pearson correlation inside the domain, per channel, averaged over channels. Returns (b,)."""
+#     # m = mask.unsqueeze(1).float()
+#     # d_mean, _, _ = masked_mean_std(d, m)
+#     # t_mean, _, _ = masked_mean_std(tgt, m)
+#     # dc = (d - d_mean) * m
+#     # yc = (tgt - t_mean) * m
+#     # corr = 1 - (dc * yc).sum((2, 3)) / ((dc.pow(2).sum((2, 3)) + 1e-8).sqrt() * (yc.pow(2).sum((2, 3)) + 1e-8).sqrt())
+#     # return corr.mean(1)
 
-    return 0
+#     return 0
 
 def wall_loss_fn(d, wall, ds_id, stats):
     """No-slip: decoded u, v should sit at the normalised position of 0 m/s on wall pixels.
@@ -105,8 +105,9 @@ def decode_losses(x0_pred, vae, wall, mask, tgt, ds_id, stats):
     d = vae.decode(x0_pred).float()
     return (wall_loss_fn(d, wall, ds_id, stats),
             outside_loss_fn(d, mask),
-            gradient_loss_fn(d, tgt, mask),
-            corr_loss_fn(d, tgt, mask))
+            # gradient_loss_fn(d, tgt, mask),
+            # corr_loss_fn(d, tgt, mask)
+            )
 
 # ---------------------------------------------------------------------------
 # Inference helper: guaranteed exact outside region
@@ -260,15 +261,15 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
             bc = out = gr = cr = zero
             if len(idx) > 0:
                 x0 = scheduler.get_x0(noisy[idx], pred[idx], t[idx], clamp_range=(-4, 4))
-                w_e, o_e, g_e, c_e = decode_losses(x0, vae, wall.to(device)[idx], mask_px[idx],
+                w_e, o_e = decode_losses(x0, vae, wall.to(device)[idx], mask_px[idx],
                                                    images[idx], ds_id[idx], stats)
                 w = ab[idx]; B = z.shape[0]
                 bc  = lam_bc   * (w * w_e).sum() / B
                 out = lam_out  * (w * o_e).sum() / B
-                gr  = lam_gr   * (w * g_e).sum() / B
-                cr  = lam_corr * (w * c_e).sum() / B
+                # gr  = lam_gr   * (w * g_e).sum() / B
+                # cr  = lam_corr * (w * c_e).sum() / B
 
-            total = eps_loss + bc + out + gr + cr
+            total = eps_loss + bc + out #+ gr + cr
             (total / acc).backward()
 
             # Flush a short final accumulation window so every batch contributes.
