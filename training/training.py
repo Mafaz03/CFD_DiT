@@ -32,7 +32,7 @@ def latent_mask_from_pixel(mask_px, latent_hw):
     """'Any pixel inside' -> latent cell inside. mask_px (B,H,W) -> (B,1,h,w).
     Use this SAME function in training and inference (samplers too)."""
     f = mask_px.shape[-1] // latent_hw[-1]
-    return F.max_pool2d(mask_px.unsqueeze(1).float(), f)
+    return F.max_pool2d(mask_px.unsqueeze(1).float(), f) 
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +50,7 @@ def masked_mean_std(tgt, m, min_std=0.05):
 def eps_loss_fn(pred, noise, mask_lat):
     """Masked MSE on the predicted noise (latent space), normalised per sample so every
     sample counts once regardless of domain size. Scalar."""
-    denom = mask_lat.sum((1, 2, 3)).clamp_min(1) * pred.shape[1]
+    denom = mask_lat.sum((1, 2, 3)).clamp_min(1) * pred.shape[1] 
     return ((pred - noise).pow(2).sum((1, 2, 3)) / denom).mean()
 
 
@@ -140,13 +140,14 @@ def prepare_batch(images, numbers, mask, wall, boundary_type, ds_id, vae, schedu
     ds_id   = ds_id.long().to(device)
 
     with torch.no_grad():
-        mu, logvar = vae.encode(images)
+        mu, logvar = vae.encode(images) # [B, 3, 256, 256] -> [B, 4, 32, 32]
         z = vae.reparameterize(mu, logvar)
 
     mask_px = mask.to(device).float()
     class_ids = boundary_type.to(device).long()
+
     # Classes 1–4 become separate channels; background class 0 is all zeros.
-    cond = F.one_hot(class_ids, num_classes=5)[..., 1:].permute(0, 3, 1, 2).float()
+    cond = F.one_hot(class_ids, num_classes=5)[..., 1:].permute(0, 3, 1, 2).float() 
 
     boundary_mask = latent_mask_from_pixel(mask_px, z.shape[-2:])
 
@@ -239,10 +240,11 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
     losses, test_losses = [], []
     for epoch in range(start_epoch, epochs):
         dit.train()
-        sums = dict(eps=0., bc=0., out=0., gr=0., cr=0., tot=0.)
+        sums = dict(eps=0., bc=0., out=0., tot=0.)
         step = 0
         opt.zero_grad()
         for images, numbers, mask, wall, _, boundary_type, ds_id in train_loader:
+            
             step += 1
             images, numbers, z, cond, mask_px, bmask, noise, t, noisy, ds_id = prepare_batch(
                 images, numbers, mask, wall, boundary_type, ds_id, vae, scheduler, device)
@@ -258,7 +260,7 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
             idx = (t < 500).nonzero().squeeze(1)
             idx = idx[torch.randperm(len(idx), device=device)[:n_dec]]
             zero = torch.zeros((), device=device)
-            bc = out = gr = cr = zero
+            bc = out = zero
             if len(idx) > 0:
                 x0 = scheduler.get_x0(noisy[idx], pred[idx], t[idx], clamp_range=(-4, 4))
                 w_e, o_e = decode_losses(x0, vae, wall.to(device)[idx], mask_px[idx],
@@ -266,10 +268,8 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
                 w = ab[idx]; B = z.shape[0]
                 bc  = lam_bc   * (w * w_e).sum() / B
                 out = lam_out  * (w * o_e).sum() / B
-                # gr  = lam_gr   * (w * g_e).sum() / B
-                # cr  = lam_corr * (w * c_e).sum() / B
 
-            total = eps_loss + bc + out #+ gr + cr
+            total = eps_loss + bc + out
             (total / acc).backward()
 
             # Flush a short final accumulation window so every batch contributes.
@@ -284,7 +284,7 @@ def train_dit(epochs, train_loader, test_loader, dit, vae, scheduler, device, st
                 torch.nn.utils.clip_grad_norm_(trainable_params, T["grad_clip"])
                 opt.step(); sched.step(); opt.zero_grad(); ema_update()
 
-            for k, v in zip(sums, (eps_loss, bc, out, gr, cr, total)):
+            for k, v in zip(sums, (eps_loss, bc, out, total)):
                 sums[k] += v.item()
 
         n = len(train_loader)
